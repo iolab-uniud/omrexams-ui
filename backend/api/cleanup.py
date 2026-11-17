@@ -81,7 +81,7 @@ def get_files(working_dir: str = None):
     # Questions: .md in DATA_DIR/questions/
     questions_dir = os.path.join(DATA_DIR, "questions")
     if os.path.exists(questions_dir):
-        for f in glob.glob(os.path.join(questions_dir, "*.md")):
+        for f in glob.glob(os.path.join(questions_dir, "**", "*.md"), recursive=True):
             data["questions"].append(os.path.relpath(f, DATA_DIR))
 
     # Fix slashes for windows (use forward slash for frontend consistency)

@@ -1,7 +1,9 @@
+import { imagesToMarkdown, markdownImagesToHtml } from './editorImages.js';
+
 // Helper function to translate HTML (Quill) to LaTeX
 export const translateToLatex = (text) => {
   if (!text) return text;
-  let latex = text;
+  let latex = imagesToMarkdown(text);
   
   // New magic variables
   latex = latex.replace(/\{\{NOME\}\}/g, '\\thestudent');
@@ -55,18 +57,19 @@ export const translateToLatex = (text) => {
 // Reverse function to decode LaTeX saved in YAML files and restore it to the Quill HTML editor
 export const latexToHtml = (latex) => {
   if (!latex) return latex;
-  let html = latex;
-  
+  let html = markdownImagesToHtml(latex);
+
+  // Inline formatting first: the variables below introduce braces ({{DATA}}...)
+  // that would break these regexes and corrupt the saved placeholders.
+  html = html.replace(/\\textbf\{([^}]+)\}/g, '<strong>$1</strong>');
+  html = html.replace(/\\textit\{([^}]+)\}/g, '<em>$1</em>');
+  html = html.replace(/\\underline\{([^}]+)\}/g, '<u>$1</u>');
+
   // Variables
   html = html.replace(/\\thestudent/g, '{{NOME}}');
   html = html.replace(/\\thematriculationno/g, '{{MATRICOLA}}');
   html = html.replace(/\\thedate/g, '{{DATA}}');
   html = html.replace(/\\thepage/g, '{{PAGINA}}');
-  
-  // Inline formatting
-  html = html.replace(/\\textbf\{([^}]+)\}/g, '<strong>$1</strong>');
-  html = html.replace(/\\textit\{([^}]+)\}/g, '<em>$1</em>');
-  html = html.replace(/\\underline\{([^}]+)\}/g, '<u>$1</u>');
   
   // Alignments (multiline support)
   html = html.replace(/\\begin\{center\}([\s\S]*?)\\end\{center\}/g, '<p class="ql-align-center">$1</p>');

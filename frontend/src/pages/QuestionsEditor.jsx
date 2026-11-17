@@ -6,9 +6,9 @@ import BackButton from '../components/BackButton';
 import HomeButton from '../components/HomeButton';
 import HelpButton from '../components/HelpButton';
 import { usePrompt } from '../hooks/usePrompt';
-import ReactQuill from 'react-quill';
-import 'react-quill/dist/quill.snow.css';
+import ImageRichTextEditor from '../components/ImageRichTextEditor';
 import { translateToLatex, latexToHtml } from '../utils/latexTranslator';
+import { formatTopicMarker, normalizeTopic, parseTopicHeading } from '../utils/questionTopics';
 
 export default function QuestionsEditor() {
   const navigate = useNavigate();
@@ -21,18 +21,18 @@ export default function QuestionsEditor() {
   const [selectedJsonFile, setSelectedJsonFile] = useState('');
   
   const [questions, setQuestions] = useState([]);
+  const [topicsEnabled, setTopicsEnabled] = useState(false);
+  const [fileTopics, setFileTopics] = useState([]);
+  const [newTopicQuestionId, setNewTopicQuestionId] = useState(null);
+  const [newTopicName, setNewTopicName] = useState('');
   const [status, setStatus] = useState(null);
+  const [imageUploads, setImageUploads] = useState(0);
+  const onImageUploadStateChange = (active) => setImageUploads(count => count + (active ? 1 : -1));
   const { prompt, PromptModal } = usePrompt();
-
-  const modules = useMemo(() => ({
-    toolbar: {
-      container: [
-        ['bold', 'italic', 'underline'],
-        [{ 'align': [] }],
-        ['clean']
-      ]
-    }
-  }), []);
+  const availableTopics = useMemo(
+    () => [...new Set([...fileTopics, ...questions.map(question => question.topic).filter(Boolean)])].sort(),
+    [fileTopics, questions]
+  );
 
   useEffect(() => {
     generateAPI.getFiles().then(res => {
@@ -45,21 +45,27 @@ export default function QuestionsEditor() {
     if (!selectedFile) {
       setQuestions([]);
       setFileTitle('');
+      setFileTopics([]);
+      setTopicsEnabled(false);
       return;
     }
     try {
       const res = await generateAPI.readQuestions(selectedFile);
-      if (res.content) {
+      if (typeof res.content === 'string') {
         const text = res.content;
         const titleMatch = text.match(/^#\s+(.+)/m);
         if (titleMatch) setFileTitle(titleMatch[1].trim());
         else setFileTitle('');
+        const topics = [...new Set([...text.matchAll(/\{topic:#([\w-]+)\}/g)].map(match => match[1]))].sort();
+        setFileTopics(topics);
+        setTopicsEnabled(topics.length > 0);
 
         const blocks = text.split(/^---$/m).map(b => b.trim()).filter(b => b.length > 0 && !b.startsWith('# '));
         const parsedQuestions = blocks.map((block, idx) => {
           const closedMatch = block.match(/^##\s+(.+)/m);
           if (closedMatch) {
-            const qText = latexToHtml(closedMatch[1].trim());
+              const heading = parseTopicHeading(closedMatch[1]);
+              const qText = latexToHtml(heading.text);
             const answers = [];
             const ansRegex = /^- \[(x|X| )\]\s+(.+)/gm;
             let m;
@@ -70,6 +76,7 @@ export default function QuestionsEditor() {
               id: Date.now() + idx,
               type: 'closed',
               text: qText,
+              topic: heading.topic,
               answers,
               lines: 5,
               vspace: 0.5,
@@ -78,7 +85,8 @@ export default function QuestionsEditor() {
           }
           const openMatch = block.match(/^###\s+(.+)/m);
           if (openMatch) {
-            const qText = latexToHtml(openMatch[1].trim());
+            const heading = parseTopicHeading(openMatch[1]);
+            const qText = latexToHtml(heading.text);
             let vspace = openMatch[1].trim().length >= 85 ? 1.8 : 1.9;
             let lines = 8;
             let answerStyle = 'lines';
@@ -100,6 +108,7 @@ export default function QuestionsEditor() {
               id: Date.now() + idx,
               type: 'open',
               text: qText,
+              topic: heading.topic,
               answers: [],
               lines,
               vspace,
@@ -119,6 +128,17 @@ export default function QuestionsEditor() {
   useEffect(() => {
     if (mode === 'edit' && filename) {
       loadAndParseFile(filename);
+    } else if (mode === 'existing' && filename) {
+      generateAPI.readQuestions(filename).then(res => {
+        const topics = [...new Set([...(res.content || '').matchAll(/\{topic:#([\w-]+)\}/g)].map(match => match[1]))].sort();
+        setFileTopics(topics);
+        setTopicsEnabled(topics.length > 0);
+      }).catch(() => {
+        setStatus({ type: 'error', message: 'Impossibile leggere i topic del file selezionato.' });
+      });
+    } else if (mode === 'new' || !filename) {
+      setFileTopics([]);
+      setTopicsEnabled(false);
     }
   }, [mode, filename]);
 
@@ -129,6 +149,7 @@ export default function QuestionsEditor() {
         id: Date.now(),
         type,
         text: '',
+        topic: '',
         answers: type === 'closed' ? [{ text: '', correct: false }, { text: '', correct: false }] : [],
         lines: 8,
         vspace: 1.9,
@@ -186,6 +207,33 @@ export default function QuestionsEditor() {
 
   const removeQuestion = (id) => {
     setQuestions(questions.filter(q => q.id !== id));
+  };
+
+  const handleTopicChange = (questionId, value) => {
+    if (value === '__create_topic__') {
+      setNewTopicQuestionId(questionId);
+      setNewTopicName('');
+      return;
+    }
+    setNewTopicQuestionId(null);
+    updateQuestion(questionId, 'topic', value);
+  };
+
+  const createTopic = () => {
+    const topic = normalizeTopic(newTopicName);
+    if (!topic) {
+      setStatus({ type: 'error', message: 'Inserisci un nome valido per il topic.' });
+      return;
+    }
+    if (availableTopics.includes(topic)) {
+      setStatus({ type: 'error', message: 'Questo topic esiste già nel file.' });
+      return;
+    }
+    updateQuestion(newTopicQuestionId, 'topic', topic);
+    setFileTopics(current => [...new Set([...current, topic])].sort());
+    setNewTopicQuestionId(null);
+    setNewTopicName('');
+    setStatus(null);
   };
 
   const handleSave = async () => {
@@ -264,32 +312,34 @@ export default function QuestionsEditor() {
         }
     }
 
-    let markdown = '';
-    if ((mode === 'new' || mode === 'edit') && !appendMode && fileTitle.trim()) {
-        markdown += `# ${fileTitle.trim()}\n\n`;
-    }
-
-    questions.forEach(q => {
-      markdown += '---\n\n';
-      if (q.type === 'closed') {
-        markdown += `## ${translateToLatex(q.text)}\n`;
-        q.answers.forEach(a => {
-          markdown += `- [${a.correct ? 'x' : ' '}] ${translateToLatex(a.text)}\n`;
-        });
-      } else {
-        markdown += `### ${translateToLatex(q.text)}\n`;
-        if (q.answerStyle === 'blank') {
-          markdown += `\\vspace{${q.lines}em}\n`;
-        } else {
-          const k = (parseFloat(q.vspace) || 0) - 2.3;
-          markdown += `\\vspace{${Number(k.toFixed(2))}em}\n`;
-          markdown += `{lines:${q.lines}em}\n`;
-        }
-      }
-      markdown += '\n';
-    });
-
     try {
+      let markdown = '';
+      if ((mode === 'new' || mode === 'edit') && !appendMode && fileTitle.trim()) {
+          markdown += `# ${fileTitle.trim()}\n\n`;
+      }
+
+      questions.forEach(q => {
+        markdown += '---\n\n';
+        if (q.type === 'closed') {
+          const topicMarker = formatTopicMarker(topicsEnabled, q.topic);
+          markdown += `## ${translateToLatex(q.text)}${topicMarker}\n`;
+          q.answers.forEach(a => {
+            markdown += `- [${a.correct ? 'x' : ' '}] ${translateToLatex(a.text)}\n`;
+          });
+        } else {
+          const topicMarker = formatTopicMarker(topicsEnabled, q.topic);
+          markdown += `### ${translateToLatex(q.text)}${topicMarker}\n`;
+          if (q.answerStyle === 'blank') {
+            markdown += `\\vspace{${q.lines}em}\n`;
+          } else {
+            const k = (parseFloat(q.vspace) || 0) - 2.3;
+            markdown += `\\vspace{${Number(k.toFixed(2))}em}\n`;
+            markdown += `{lines:${q.lines}em}\n`;
+          }
+        }
+        markdown += '\n';
+      });
+
       await generateAPI.saveQuestions({
         filename: finalFilenameToUse,
         content: markdown,
@@ -316,7 +366,7 @@ export default function QuestionsEditor() {
       }
       // If mode === 'edit', we keep the questions populated so the user can continue editing.
     } catch (e) {
-      setStatus({ type: 'error', message: 'Errore durante il salvataggio.' });
+      setStatus({ type: 'error', message: e.response?.data?.detail || e.message || 'Errore durante il salvataggio.' });
     }
   };
 
@@ -441,6 +491,26 @@ export default function QuestionsEditor() {
         )}
       </div>
 
+      <section className="bg-white p-4 rounded-xl shadow-sm border border-gray-200">
+        <label className="flex items-start gap-3 cursor-pointer">
+          <input
+            type="checkbox"
+            className="mt-1 h-4 w-4 rounded border-gray-300 text-blue-600"
+            checked={topicsEnabled}
+            onChange={(event) => {
+              setTopicsEnabled(event.target.checked);
+              setNewTopicQuestionId(null);
+            }}
+          />
+          <span>
+            <span className="block font-semibold text-gray-800">Abilita i topic per questo file</span>
+            <span className="block text-sm text-gray-600">
+              Le domande possono essere associate a un topic; nel Markdown verrà scritto il marcatore <code>{'{topic:#nome}'}</code>.
+            </span>
+          </span>
+        </label>
+      </section>
+
       <div className="space-y-6">
         {questions.map((q, idx) => (
           <div key={q.id} className="bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-blue-400 hover:shadow-md relative group">
@@ -451,6 +521,44 @@ export default function QuestionsEditor() {
             </div>
             
             <h3 className="text-lg font-bold mb-4 text-blue-900">Domanda {idx + 1} ({q.type === 'closed' ? 'chiusa' : 'aperta'})</h3>
+
+            {topicsEnabled && (
+              <div className="mb-4 max-w-xl">
+                <label htmlFor={`topic-${q.id}`} className="block text-sm font-medium text-gray-700 mb-1">Topic</label>
+                <select
+                  id={`topic-${q.id}`}
+                  className="w-full border rounded-lg p-2"
+                  value={q.topic || ''}
+                  onChange={(event) => handleTopicChange(q.id, event.target.value)}
+                >
+                  <option value="">Senza topic</option>
+                  {availableTopics.map(topic => <option key={topic} value={topic}>#{topic}</option>)}
+                  <option value="__create_topic__">+ Crea nuovo topic…</option>
+                </select>
+                {newTopicQuestionId === q.id && (
+                  <div className="mt-2 flex gap-2">
+                    <input
+                      type="text"
+                      className="min-w-0 flex-1 border rounded-lg p-2"
+                      value={newTopicName}
+                      placeholder="es. algebra-lineare"
+                      aria-label="Nome del nuovo topic"
+                      onChange={(event) => setNewTopicName(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') createTopic();
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700"
+                      onClick={createTopic}
+                    >
+                      Crea
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             
             <div className="mb-4">
               <label className="flex justify-between items-end text-sm font-medium text-gray-700 mb-1">
@@ -460,11 +568,11 @@ export default function QuestionsEditor() {
                 )}
               </label>
               <div className="bg-white rounded-lg shadow-sm border border-gray-200">
-                <ReactQuill 
-                  theme="snow"
+                <ImageRichTextEditor
+                  label={`Domanda ${idx + 1}`}
+                  onUploadStateChange={onImageUploadStateChange}
                   value={q.text || ''}
                   onChange={(val) => updateQuestion(q.id, 'text', val)}
-                  modules={modules}
                   placeholder="Inserisci la domanda..."
                   className="rounded-b-lg"
                 />
@@ -544,11 +652,11 @@ export default function QuestionsEditor() {
                         title="Segna come risposta corretta"
                       />
                       <div className={`flex-1 bg-white rounded-lg shadow-sm border ${ans.correct ? 'border-green-400 bg-green-50' : 'border-gray-200'}`}>
-                        <ReactQuill 
-                          theme="snow"
+                        <ImageRichTextEditor
+                          label={`Risposta ${aIdx + 1}, domanda ${idx + 1}`}
+                          onUploadStateChange={onImageUploadStateChange}
                           value={ans.text || ''}
                           onChange={(val) => updateAnswer(q.id, aIdx, 'text', val)}
-                          modules={modules}
                           placeholder={`Risposta ${aIdx + 1}`}
                           className="rounded-b-lg"
                         />
@@ -619,7 +727,8 @@ export default function QuestionsEditor() {
         {questions.length > 0 && (
           <button 
             onClick={handleSave}
-            className={`px-8 py-3 text-white rounded-xl font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2 mt-4 ${mode === 'edit' && updateExams ? 'bg-orange-600 hover:bg-orange-700' : 'bg-blue-600 hover:bg-blue-700'}`}
+            disabled={imageUploads > 0}
+            className={`px-8 py-3 text-white rounded-xl font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-2 mt-4 disabled:opacity-50 ${mode === 'edit' && updateExams ? 'bg-orange-600 hover:bg-orange-700' : 'bg-blue-600 hover:bg-blue-700'}`}
           >
             <Save size={20} /> 
             {mode === 'edit' && updateExams ? 'Salva domande e aggiorna esami' : 'Salva nel Markdown'}

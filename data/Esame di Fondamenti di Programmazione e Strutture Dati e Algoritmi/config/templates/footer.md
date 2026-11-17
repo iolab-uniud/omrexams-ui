@@ -1,0 +1,1 @@
+\begin{center}\thepage\end{center}

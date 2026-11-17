@@ -1,8 +1,7 @@
-import React, { useRef, useMemo } from 'react';
-import ReactQuill from 'react-quill';
-import 'react-quill/dist/quill.snow.css';
+import React, { useRef } from 'react';
+import ImageRichTextEditor from './ImageRichTextEditor';
 
-const RichTextEditor = ({ value, onChange, placeholder, label }) => {
+const RichTextEditor = ({ value, onChange, placeholder, label, assetFolder, onUploadStateChange }) => {
   const quillRef = useRef(null);
 
   const insertTag = (tag) => {
@@ -13,16 +12,6 @@ const RichTextEditor = ({ value, onChange, placeholder, label }) => {
     quill.insertText(cursorPosition, tag);
     quill.setSelection(cursorPosition + tag.length);
   };
-
-  const modules = useMemo(() => ({
-    toolbar: {
-      container: [
-        ['bold', 'italic', 'underline'],
-        [{ 'align': [] }],
-        ['clean']
-      ]
-    }
-  }), []);
 
   return (
     <div className="mb-6">
@@ -37,12 +26,13 @@ const RichTextEditor = ({ value, onChange, placeholder, label }) => {
         </div>
       </div>
       <div className="bg-white rounded-lg shadow-sm border border-gray-200">
-        <ReactQuill 
-          ref={quillRef}
-          theme="snow" 
+        <ImageRichTextEditor
+          editorRef={quillRef}
+          label={label}
+          assetFolder={assetFolder}
+          onUploadStateChange={onUploadStateChange}
           value={value || ''} 
           onChange={onChange} 
-          modules={modules}
           placeholder={placeholder}
           className="h-32 rounded-b-lg"
         />
@@ -103,13 +93,15 @@ const LivePreview = ({ header, preamble, footer }) => {
   );
 };
 
-export default function HeaderFooterEditor({ config, setConfig }) {
+export default function HeaderFooterEditor({ config, setConfig, onUploadStateChange }) {
   return (
     <div className="flex flex-col lg:flex-row gap-8">
       {/* Column Editor */}
       <div className="flex-1 space-y-8 pb-10">
         <RichTextEditor 
           label="Testata (Header)"
+          assetFolder={config.exam.name}
+          onUploadStateChange={onUploadStateChange}
           placeholder="Inserisci la testata (es. dati universitari, nome, data...)"
           value={config.header}
           onChange={(val) => setConfig(prev => ({ ...prev, header: val }))}
@@ -118,6 +110,8 @@ export default function HeaderFooterEditor({ config, setConfig }) {
         
         <RichTextEditor 
           label="Istruzioni per gli studenti (Preamble)"
+          assetFolder={config.exam.name}
+          onUploadStateChange={onUploadStateChange}
           placeholder="Istruzioni generali (es. non usare la matita, riempire bene i cerchi...)"
           value={config.preamble}
           onChange={(val) => setConfig(prev => ({ ...prev, preamble: val }))}
@@ -126,6 +120,8 @@ export default function HeaderFooterEditor({ config, setConfig }) {
         
         <RichTextEditor 
           label="Piè di pagina (Footer)"
+          assetFolder={config.exam.name}
+          onUploadStateChange={onUploadStateChange}
           placeholder="Inserisci il piè di pagina (es. numero pagina...)"
           value={config.footer}
           onChange={(val) => setConfig(prev => ({ ...prev, footer: val }))}

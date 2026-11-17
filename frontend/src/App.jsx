@@ -10,6 +10,8 @@ import Backup from './pages/Backup';
 import Cleanup from './pages/Cleanup';
 import QuestionsEditor from './pages/QuestionsEditor';
 import Associate from './pages/Associate';
+import ImportWizard from './pages/ImportWizard';
+import GeneratedExams from './pages/GeneratedExams';
 
 function App() {
   return (
@@ -18,6 +20,7 @@ function App() {
         <Routes>
           <Route path="/dashboard" element={<Dashboard />} />
           <Route path="/generate" element={<Generate />} />
+          <Route path="/generated-exams" element={<GeneratedExams />} />
           <Route path="/correct" element={<Correct />} />
           <Route path="/manual_correction" element={<ManualCorrection />} />
           <Route path="/mark" element={<Mark />} />
@@ -25,6 +28,7 @@ function App() {
           <Route path="/backup" element={<Backup />} />
           <Route path="/cleanup" element={<Cleanup />} />
           <Route path="/questions" element={<QuestionsEditor />} />
+          <Route path="/import" element={<ImportWizard />} />
           <Route path="/associate" element={<Associate />} />
           <Route path="/" element={<Navigate to="/dashboard" replace />} />
         </Routes>

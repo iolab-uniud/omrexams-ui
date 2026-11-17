@@ -14,6 +14,40 @@ export const dashboardAPI = {
     const response = await apiClient.get('/api/dashboard/status');
     return response.data;
   },
+  getGeneratedPdfs: async () => {
+    const response = await apiClient.get('/api/dashboard/generated-pdfs');
+    return response.data;
+  },
+  startBooklet: async (folder, filename) => {
+    const response = await apiClient.post('/api/dashboard/booklet', { folder, filename });
+    return response.data;
+  },
+  getBookletStatus: async (taskId) => {
+    const response = await apiClient.get(`/api/dashboard/booklet/${encodeURIComponent(taskId)}`);
+    return response.data;
+  },
+  startDistribution: async (folder, filename, halfRow, paper) => {
+    const response = await apiClient.post('/api/dashboard/distribution', {
+      folder, filename, half_row: halfRow, paper,
+    });
+    return response.data;
+  },
+  getDistributionStatus: async (taskId) => {
+    const response = await apiClient.get(`/api/dashboard/distribution/${encodeURIComponent(taskId)}`);
+    return response.data;
+  },
+  cancelDistribution: async (taskId) => {
+    const response = await apiClient.post(`/api/dashboard/distribution/${encodeURIComponent(taskId)}/cancel`);
+    return response.data;
+  },
+  startQrValidation: async (folder, filename) => {
+    const response = await apiClient.post('/api/dashboard/validate-qrs', { folder, filename });
+    return response.data;
+  },
+  getQrValidationStatus: async (taskId) => {
+    const response = await apiClient.get(`/api/dashboard/validate-qrs/${encodeURIComponent(taskId)}`);
+    return response.data;
+  },
   previewExcel: async (filename, folder, headerRows = 1, indexCols = 0, centerHeaders = false) => {
     let url = `/api/dashboard/preview_excel?filename=${filename}&headerRows=${headerRows}&indexCols=${indexCols}&centerHeaders=${centerHeaders}`;
     if (folder) url += `&folder=${encodeURIComponent(folder)}`;
@@ -23,18 +57,71 @@ export const dashboardAPI = {
 };
 
 export const generateAPI = {
+  getStudentColumns: async (filename, marker) => {
+    const response = await apiClient.get('/api/generate/student-columns', {
+      params: { filename, ...marker }
+    });
+    return response.data;
+  },
+  saveConfig: async (config) => {
+    const response = await apiClient.post('/api/generate/config/save', { config });
+    return response.data;
+  },
   getConfig: async (folder) => {
     const response = await apiClient.get(`/api/generate/config?folder=${folder}`);
+    return response.data;
+  },
+  uploadConfig: async (file) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    const response = await apiClient.post('/api/generate/config/upload', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' }
+    });
     return response.data;
   },
   getFiles: async () => {
     const response = await apiClient.get('/api/generate/files');
     return response.data;
   },
+  uploadQuestionsArchive: async (file, conflicts = 'ask') => {
+    const formData = new FormData();
+    formData.append('file', file);
+    const response = await apiClient.post('/api/generate/upload/questions-archive', formData, {
+      params: { conflicts },
+      headers: { 'Content-Type': 'multipart/form-data' }
+    });
+    return response.data;
+  },
+  uploadQuestionReplacement: async (file) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    const response = await apiClient.post('/api/generate/questions/replacement/upload', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' }
+    });
+    return response.data;
+  },
+  exportPackage: async (requestData) => {
+    const response = await apiClient.post('/api/generate/export-package', requestData, {
+      responseType: 'blob'
+    });
+    return {
+      blob: response.data,
+      warningCount: Number(response.headers['x-package-warning-count'] || 0)
+    };
+  },
   uploadQuestion: async (file) => {
     const formData = new FormData();
     formData.append('file', file);
     const response = await apiClient.post('/api/generate/upload/question', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' }
+    });
+    return response.data;
+  },
+  uploadImage: async (file, folder) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    const response = await apiClient.post('/api/generate/upload/image', formData, {
+      params: folder ? { folder } : {},
       headers: { 'Content-Type': 'multipart/form-data' }
     });
     return response.data;
@@ -61,6 +148,14 @@ export const generateAPI = {
   },
   startGeneration: async (requestData) => {
     const response = await apiClient.post('/api/generate/start', requestData);
+    return response.data;
+  },
+  getActiveGeneration: async () => {
+    const response = await apiClient.get('/api/generate/active');
+    return response.data;
+  },
+  cancelGeneration: async (taskId) => {
+    const response = await apiClient.post(`/api/generate/${encodeURIComponent(taskId)}/cancel`);
     return response.data;
   },
   testLayout: async (requestData) => {

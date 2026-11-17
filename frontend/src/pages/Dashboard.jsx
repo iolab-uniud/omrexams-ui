@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { FilePlus, ScanText, CheckCircle, FileOutput, Library, ClipboardEdit, Archive, Trash2, FileEdit } from 'lucide-react';
+import { FilePlus, FileText, ScanText, CheckCircle, FileOutput, Library, ClipboardEdit, Archive, Trash2, FileEdit, Upload } from 'lucide-react';
 
 export default function Dashboard() {
   return (
@@ -57,7 +57,23 @@ export default function Dashboard() {
       {/* Help tools section */}
       <div className="mt-12">
         <h2 className="text-2xl font-bold mb-6 text-gray-800 border-b pb-2">Strumenti di ausilio</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+
+          <Link to="/generated-exams" className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-blue-400 hover:shadow-md transition-all flex flex-col items-center text-center">
+            <div className="bg-blue-50 text-blue-600 p-4 rounded-full mb-4 group-hover:scale-110 transition-transform">
+              <FileText size={32} />
+            </div>
+            <h3 className="text-lg font-semibold text-gray-800 mb-2">Esami generati</h3>
+            <p className="text-sm text-gray-500">Apri o scarica i PDF degli esami già generati.</p>
+          </Link>
+
+          <Link to="/import" className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-blue-400 hover:shadow-md transition-all flex flex-col items-center text-center">
+            <div className="bg-blue-50 text-blue-600 p-4 rounded-full mb-4 group-hover:scale-110 transition-transform">
+              <Upload size={32} />
+            </div>
+            <h3 className="text-lg font-semibold text-gray-800 mb-2">Importa compito</h3>
+            <p className="text-sm text-gray-500">Carica una configurazione o un package ZIP e verifica i file prima della generazione.</p>
+          </Link>
 
           <Link to="/questions" className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-blue-400 hover:shadow-md transition-all flex flex-col items-center text-center">
             <div className="bg-blue-50 text-blue-600 p-4 rounded-full mb-4 group-hover:scale-110 transition-transform">

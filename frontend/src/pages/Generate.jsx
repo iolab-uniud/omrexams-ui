@@ -1,18 +1,70 @@
 import React, { useState, useEffect } from 'react';
 import { generateAPI } from '../api/client';
-import { Play, Upload, CheckCircle2, AlertCircle, ArrowLeft, FilePlus, X, FileText, FileEdit, Copy, Plus, Search, Library } from 'lucide-react';
+import { Play, Square, Upload, CheckCircle2, AlertCircle, ArrowLeft, FilePlus, X, FileText, Copy, Plus, Search, Download } from 'lucide-react';
 import HeaderFooterEditor from '../components/HeaderFooterEditor';
-import { useNavigate, Link } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import PDFPreview from '../components/PDFPreview';
 import BackButton from '../components/BackButton';
 import HomeButton from '../components/HomeButton';
 import HelpButton from '../components/HelpButton';
+import QuestionSettings from '../components/QuestionSettings';
+import { renameVariant, orderedSelector } from '../utils/profileEditor';
+import { imagesToMarkdown, markdownImagesToHtml } from '../utils/editorImages';
 import { usePrompt } from '../hooks/usePrompt';
+
+const LayoutWarnings = ({ warnings, truncated = 0 }) => {
+  if (!warnings?.length) return null;
+  return (
+    <div role="alert" className="mt-4 p-4 bg-orange-50 border border-orange-200 rounded text-orange-800">
+      <p className="font-bold">Possibili sconfinamenti nell'area di lettura ottica</p>
+      <ul className="list-disc ml-5 mt-2">
+        {warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+      </ul>
+      {truncated > 0 && <p className="mt-2">Altri avvisi non mostrati: {truncated}.</p>}
+    </div>
+  );
+};
+
+const mapQuestionRules = (questions) => {
+  const selectedQuestions = questions.filter(question => question.from && question.draw);
+
+  return selectedQuestions.map((question) => {
+    const rule = {
+      from: question.from,
+      draw: parseInt(question.draw, 10)
+    };
+
+    if (question.range == null) return rule;
+    if (!Array.isArray(question.range) || question.range.length !== 2) {
+      throw new Error('Ogni intervallo deve contenere un indice iniziale e uno finale.');
+    }
+
+    const parseBound = (value, label) => {
+      if (value === '' || value == null) return null;
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        throw new Error(`L'indice ${label} dell'intervallo deve essere un intero positivo.`);
+      }
+      return parsed;
+    };
+
+    const start = parseBound(question.range[0], 'iniziale');
+    const end = parseBound(question.range[1], 'finale');
+    if (start !== null && end !== null && end < start) {
+      throw new Error("L'indice finale deve essere maggiore o uguale a quello iniziale.");
+    }
+
+    if (start !== null || end !== null) {
+      rule.range = [start, end];
+    }
+    return rule;
+  });
+};
 
 // Helper function to translate HTML (Quill) to LaTeX
 const translateToLatex = (text) => {
   if (!text) return text;
-  let latex = text;
+  let latex = imagesToMarkdown(text, 'data');
   
   // New magic variables
   latex = latex.replace(/\{\{NOME\}\}/g, '\\thestudent');
@@ -65,18 +117,19 @@ const translateToLatex = (text) => {
 // Reverse function to decode LaTeX saved in YAML files and restore it to the Quill HTML editor
 const latexToHtml = (latex) => {
   if (!latex) return latex;
-  let html = latex;
-  
+  let html = markdownImagesToHtml(latex, 'data');
+
+  // Inline formatting first: the variables below introduce braces ({{DATA}}...)
+  // that would break these regexes and corrupt the saved placeholders.
+  html = html.replace(/\\textbf\{([^}]+)\}/g, '<strong>$1</strong>');
+  html = html.replace(/\\textit\{([^}]+)\}/g, '<em>$1</em>');
+  html = html.replace(/\\underline\{([^}]+)\}/g, '<u>$1</u>');
+
   // Variables
   html = html.replace(/\\thestudent/g, '{{NOME}}');
   html = html.replace(/\\thematriculationno/g, '{{MATRICOLA}}');
   html = html.replace(/\\thedate/g, '{{DATA}}');
   html = html.replace(/\\thepage/g, '{{PAGINA}}');
-  
-  // Inline formatting
-  html = html.replace(/\\textbf\{([^}]+)\}/g, '<strong>$1</strong>');
-  html = html.replace(/\\textit\{([^}]+)\}/g, '<em>$1</em>');
-  html = html.replace(/\\underline\{([^}]+)\}/g, '<u>$1</u>');
   
   // Alignments (multiline support)
   html = html.replace(/\\begin\{center\}([\s\S]*?)\\end\{center\}/g, '<p class="ql-align-center">$1</p>');
@@ -94,54 +147,291 @@ const latexToHtml = (latex) => {
   return html;
 };
 
+const buildConfigPayload = (config) => {
+  const payload = JSON.parse(JSON.stringify(config));
+  payload.seed = parseGenerationSeed(payload.seed);
+  payload.header = translateToLatex(payload.header);
+  payload.preamble = translateToLatex(payload.preamble);
+  payload.footer = translateToLatex(payload.footer);
+
+  if (!payload.exam.max_questions) delete payload.exam.max_questions;
+  if (!payload.exam.max_open_questions) delete payload.exam.max_open_questions;
+  if (!payload.exam.page_limits) delete payload.exam.page_limits;
+
+  const mappedQuestions = mapQuestionRules(payload.questions || []);
+  payload.questions = mappedQuestions.length > 0 ? mappedQuestions : undefined;
+  for (const profile of Object.values(payload.profiles || {})) {
+    if (profile.questions !== undefined) profile.questions = mapQuestionRules(profile.questions);
+  }
+  return payload;
+};
+
+const createDefaultConfig = () => ({
+  seed: 42,
+  exam: { name: 'Esame', language: 'it', shuffle_questions: true, shuffle_answers: true, max_questions: '', max_open_questions: '', page_limits: '', qr_eclevel: 'H' },
+  choices: { circled: false, usesf: false, oneparchoices: false },
+  paper: 'A4',
+  dyslexia: false,
+  easyreading: false,
+  header: '',
+  footer: '',
+  preamble: '',
+  excel: {
+    data_marker: { skip_until: '', on_column: 0, skip_rows: 0 },
+    fields: { id: 'id', name: 'name', surname: 'surname', email: '' }
+  },
+  questions: []
+});
+
+const normalizeConfig = (savedConfig) => {
+  const config = createDefaultConfig();
+  if (!savedConfig || typeof savedConfig !== 'object') return config;
+
+  if (savedConfig.exam && typeof savedConfig.exam === 'object') {
+    config.exam = { ...config.exam, ...savedConfig.exam };
+    const language = String(config.exam.language ?? '').trim().toLowerCase();
+    if (['italian', 'italiano', 'it'].includes(language)) config.exam.language = 'it';
+    if (['english', 'inglese', 'en'].includes(language)) config.exam.language = 'en';
+  }
+  if (savedConfig.choices && typeof savedConfig.choices === 'object') {
+    config.choices = { ...config.choices, ...savedConfig.choices };
+  }
+  if (savedConfig.excel && typeof savedConfig.excel === 'object') {
+    config.excel = { ...config.excel, ...savedConfig.excel };
+    if (savedConfig.excel.data_marker && typeof savedConfig.excel.data_marker === 'object') {
+      config.excel.data_marker = { ...config.excel.data_marker, ...savedConfig.excel.data_marker };
+    }
+    if (savedConfig.excel.fields && typeof savedConfig.excel.fields === 'object') {
+      config.excel.fields = { ...config.excel.fields, ...savedConfig.excel.fields };
+    }
+  }
+
+  ['seed', 'paper', 'dyslexia', 'easyreading', 'header', 'footer', 'preamble', 'profiles', 'profile_selector'].forEach(key => {
+    if (savedConfig[key] !== undefined && savedConfig[key] !== null) config[key] = savedConfig[key];
+  });
+  config.header = latexToHtml(config.header);
+  config.preamble = latexToHtml(config.preamble);
+  config.footer = latexToHtml(config.footer);
+  if (Array.isArray(savedConfig.questions)) {
+    config.questions = savedConfig.questions.map(question => {
+      const rule = question && typeof question === 'object' ? question : {};
+      return {
+        ...rule,
+        from: rule.from ?? rule.source ?? '',
+        draw: rule.draw ?? rule.use ?? 1
+      };
+    });
+  }
+  return config;
+};
+
+const getConfigWarnings = (config) => {
+  const warnings = [];
+  if (config?.exam?.grading_scale !== undefined) {
+    warnings.push('exam.grading_scale è conservato ma non applicato dalla generazione web.');
+  }
+  if (config?.excel?.encoding !== undefined) {
+    warnings.push('excel.encoding è conservato ma non applicato ai file Excel.');
+  }
+  return warnings;
+};
+
+const getRequestError = (error) => {
+  const detail = error.response?.data?.detail;
+  return typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : error.message;
+};
+
+const parseGenerationSeed = (value) => {
+  if (value === '' || value === null || value === undefined) {
+    throw new Error('Inserisci un seed intero valido.');
+  }
+  const seed = Number(value);
+  if (!Number.isSafeInteger(seed)) {
+    throw new Error('Il seed deve essere un intero valido.');
+  }
+  return seed;
+};
+
+const buildStudentFilter = (runtime) => {
+  if (!runtime.student_filter_enabled) return undefined;
+
+  const column = runtime.student_filter_column.trim();
+  const value = runtime.student_filter_value.trim();
+  if (!column) throw new Error('Indica la colonna Excel da usare per il filtro.');
+  if (['equals', 'contains'].includes(runtime.student_filter_operator) && !value) {
+    throw new Error('Indica il valore da usare per il filtro Excel.');
+  }
+
+  return {
+    column,
+    operator: runtime.student_filter_operator,
+    value: ['equals', 'contains'].includes(runtime.student_filter_operator) ? value : undefined
+  };
+};
+
 export default function Generate() {
   const navigate = useNavigate();
-  const [config, setConfig] = useState({
-    exam: { name: 'Esame', language: 'it', shuffle_questions: true, shuffle_answers: true, max_questions: '', max_open_questions: '', page_limits: '', qr_eclevel: 'H' },
-    choices: { circled: false, usesf: false },
-    paper: 'A4',
-    dyslexia: false,
-    header: '',
-    footer: '',
-    preamble: '',
-    excel: {
-      data_marker: { skip_until: '', on_column: 0, skip_rows: 0 },
-      fields: { id: 'id', name: 'name', surname: 'surname', email: '' }
-    },
-    questions: []
-  });
+  const location = useLocation();
+  const importResult = location.state?.importResult;
+  const [config, setConfig] = useState(() => (
+    importResult?.config ? normalizeConfig(importResult.config) : createDefaultConfig()
+  ));
 
   const [runtime, setRuntime] = useState({
     date: new Date().toISOString().split('T')[0],
     is_anonymous: false,
     num_anonymous_exams: 1,
     selected_student_file: '',
+    student_filter_enabled: false,
+    student_filter_column: 'Misure Compensative',
+    student_filter_operator: 'not_empty',
+    student_filter_value: '',
     output_prefix: 'esame_generato',
     split: '',
-    seed: Math.floor(Math.random() * 1000000),
     rotated: false,
     save_config: false,
     config_output_name: '',
-    dyslexia_count: ''
+    dyslexia_count: '',
+    check_overfull: false
   });
 
   const [availableFiles, setAvailableFiles] = useState({ questions: [], students: [], working_dirs: [], jsons_by_dir: {}, configs_by_dir: {} });
   const [taskId, setTaskId] = useState(null);
   const [progress, setProgress] = useState(null);
   const [error, setError] = useState(null);
+  const [streamError, setStreamError] = useState(null);
+  const [cancelError, setCancelError] = useState(null);
+  const [isStarting, setIsStarting] = useState(false);
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
+  const [imageUploads, setImageUploads] = useState(0);
+  const onImageUploadStateChange = (active) => setImageUploads(count => count + (active ? 1 : -1));
+  const [configSaveMessage, setConfigSaveMessage] = useState('');
+  const [studentColumns, setStudentColumns] = useState([]);
+  const [columnsFile, setColumnsFile] = useState('');
+  const [columnsLoading, setColumnsLoading] = useState(false);
+  const [columnsError, setColumnsError] = useState('');
+  const [selectedProfile, setSelectedProfile] = useState('');
+  const profileNames = Object.keys(config.profiles || {});
+  const activeProfile = profileNames.includes(selectedProfile) ? selectedProfile : profileNames[0];
+  const matchingStudentColumn = value => studentColumns.find(column => column.toLowerCase() === String(value || '').trim().toLowerCase()) ?? value ?? '';
+  const hasQuestionRules = [config, ...Object.values(config.profiles || {})].some(options => (
+    options.questions?.some(rule => rule.from && Number(rule.draw) > 0)
+  ));
+  const [isCancelling, setIsCancelling] = useState(false);
+  const [isCheckingActive, setIsCheckingActive] = useState(true);
+  const [importWarnings, setImportWarnings] = useState(() => [
+    ...(importResult?.warnings || []),
+    ...getConfigWarnings(importResult?.config)
+  ]);
+  const [packageMetadata, setPackageMetadata] = useState(() => ({
+    description: '',
+    course: '',
+    author: '',
+    notes: '',
+    ...(importResult?.metadata || {})
+  }));
+  const [isExportingPackage, setIsExportingPackage] = useState(false);
+  const [exportMessage, setExportMessage] = useState(null);
   const [dataDir, setDataDir] = useState('');
   const [workingDir, setWorkingDir] = useState('');
   const [selectedConfig, setSelectedConfig] = useState('');
   
   const [isTestLoading, setIsTestLoading] = useState(false);
   const [testPdfUrl, setTestPdfUrl] = useState(null);
+  const [testPdfSeed, setTestPdfSeed] = useState(null);
+  const [testWarnings, setTestWarnings] = useState([]);
   const [showTestModal, setShowTestModal] = useState(false);
   const [testOutputPrefix, setTestOutputPrefix] = useState('test_layout');
   
   const { prompt, PromptModal } = usePrompt();
 
   useEffect(() => {
-    loadFiles();
+    loadFiles().catch(e => {
+      console.error(e);
+      setError(getRequestError(e));
+    });
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    if (!runtime.selected_student_file) {
+      setStudentColumns([]);
+      setColumnsFile('');
+      setColumnsError('');
+      setColumnsLoading(false);
+      return;
+    }
+    setColumnsLoading(true);
+    setColumnsError('');
+    const marker = config.excel.data_marker;
+    generateAPI.getStudentColumns(runtime.selected_student_file, marker)
+      .then(({ columns, skip_rows }) => {
+        if (!mounted) return;
+        setStudentColumns(columns);
+        setColumnsFile(runtime.selected_student_file);
+        setRuntime(previous => {
+          const column = columns.find(value => value.toLowerCase() === previous.student_filter_column.trim().toLowerCase());
+          return column ? { ...previous, student_filter_column: column } : previous;
+        });
+        setConfig(previous => {
+          const fields = { ...previous.excel.fields };
+          const aliases = {
+            id: ['id', 'matricola'], name: ['name', 'nome'],
+            surname: ['surname', 'cognome'], email: ['email', 'e-mail']
+          };
+          for (const [key, candidates] of Object.entries(aliases)) {
+            const current = fields[key] || '';
+            const match = columns.find(column => column.toLowerCase() === current.trim().toLowerCase());
+            if (match) fields[key] = match;
+            else if (!current || current === key) {
+              const suggested = columns.find(column => candidates.includes(column.toLowerCase()));
+              if (suggested) fields[key] = suggested;
+            }
+          }
+          const updated = { ...previous, excel: {
+            ...previous.excel, fields, data_marker: { ...previous.excel.data_marker, skip_rows }
+          } };
+          if (previous.profile_selector) {
+            const selector = previous.profile_selector;
+            if (selector.rules) {
+              updated.profile_selector = { ...selector, rules: selector.rules.map(rule => ({
+                ...rule, column: columns.find(column => column.toLowerCase() === rule.column.trim().toLowerCase()) ?? rule.column
+              })) };
+            } else {
+              const match = columns.find(column => column.toLowerCase() === selector.column.trim().toLowerCase());
+              if (match) updated.profile_selector = { ...selector, column: match };
+            }
+          }
+          return updated;
+        });
+      })
+      .catch(e => {
+        if (mounted) {
+          setStudentColumns([]);
+          setColumnsError(getRequestError(e));
+        }
+      })
+      .finally(() => { if (mounted) setColumnsLoading(false); });
+    return () => { mounted = false; };
+  }, [runtime.selected_student_file, config.excel.data_marker?.skip_rows, config.excel.data_marker?.on_column, config.excel.data_marker?.skip_until]);
+
+  useEffect(() => {
+    let mounted = true;
+    generateAPI.getActiveGeneration()
+      .then(active => {
+        if (mounted && active) {
+          setWorkingDir(active.working_dir);
+          setRuntime(prev => ({ ...prev, output_prefix: active.output_prefix }));
+          setTaskId(active.task_id);
+        }
+      })
+      .catch(e => {
+        if (mounted) setError(`Impossibile controllare la generazione attiva: ${getRequestError(e)}`);
+      })
+      .finally(() => {
+        if (mounted) setIsCheckingActive(false);
+      });
+    return () => { mounted = false; };
   }, []);
 
   useEffect(() => {
@@ -149,31 +439,30 @@ export default function Generate() {
     const sse = new EventSource(`/api/sse/stream/${taskId}`);
     sse.onmessage = (e) => {
       const data = JSON.parse(e.data);
-      if (data.error) {
+      setStreamError(null);
+      if (data.error && data.completed === undefined) {
         setError(data.error);
         sse.close();
+        setTaskId(null);
+        setProgress(null);
       } else {
         setProgress(data);
         if (data.completed) sse.close();
       }
     };
     sse.onerror = () => {
-      setError("Connessione SSE persa.");
-      sse.close();
+      setStreamError("Connessione allo stato della generazione persa; riconnessione in corso.");
     };
     return () => sse.close();
   }, [taskId]);
 
   const loadFiles = async () => {
-    try {
-      const files = await generateAPI.getFiles();
-      setAvailableFiles(files);
-      if (files.configs_by_dir && Object.keys(files.configs_by_dir).length > 0) {
-        setSelectedConfig(Object.keys(files.configs_by_dir)[0]);
-      }
-    } catch (e) {
-      console.error(e);
+    const files = await generateAPI.getFiles();
+    setAvailableFiles(files);
+    if (files.configs_by_dir && Object.keys(files.configs_by_dir).length > 0) {
+      setSelectedConfig(Object.keys(files.configs_by_dir)[0]);
     }
+    return files;
   };
 
   const loadConfig = async () => {
@@ -181,78 +470,93 @@ export default function Generate() {
     try {
       const savedConfig = await generateAPI.getConfig(selectedConfig);
       if (savedConfig && Object.keys(savedConfig).length > 0) {
-        // Reset HTML for WYSIWYG editor
-        if (savedConfig.header) savedConfig.header = latexToHtml(savedConfig.header);
-        if (savedConfig.preamble) savedConfig.preamble = latexToHtml(savedConfig.preamble);
-        if (savedConfig.footer) savedConfig.footer = latexToHtml(savedConfig.footer);
-        
-        setConfig(() => {
-          const newConfig = {
-            exam: { name: 'Esame', language: 'it', shuffle_questions: true, shuffle_answers: true, max_questions: '', max_open_questions: '', page_limits: '', qr_eclevel: 'H' },
-            choices: { circled: false, usesf: false },
-            paper: 'A4',
-            dyslexia: false,
-            header: '',
-            footer: '',
-            preamble: '',
-            excel: {
-              data_marker: { skip_until: '', on_column: 0, skip_rows: 0 },
-              fields: { id: 'id', name: 'name', surname: 'surname', email: '' }
-            },
-            questions: []
-          };
-          
-          if (savedConfig.exam) {
-            newConfig.exam = { ...newConfig.exam, ...savedConfig.exam };
-          }
-          if (savedConfig.choices) {
-            newConfig.choices = { ...newConfig.choices, ...savedConfig.choices };
-          }
-          if (savedConfig.excel) {
-            newConfig.excel = { ...newConfig.excel, ...savedConfig.excel };
-            if (savedConfig.excel.data_marker) {
-              newConfig.excel.data_marker = { ...newConfig.excel.data_marker, ...savedConfig.excel.data_marker };
-            }
-            if (savedConfig.excel.fields) {
-              newConfig.excel.fields = { ...newConfig.excel.fields, ...savedConfig.excel.fields };
-            }
-          }
-          
-          const baseKeys = ['paper', 'dyslexia', 'header', 'footer', 'preamble', 'questions'];
-          baseKeys.forEach(k => {
-            if (savedConfig[k] !== undefined) {
-              newConfig[k] = savedConfig[k];
-            }
-          });
-          
-          return newConfig;
-        });
+        setConfig(normalizeConfig(savedConfig));
+        setImportWarnings(getConfigWarnings(savedConfig));
         
         if (savedConfig.students) {
           setRuntime(prev => ({ ...prev, is_anonymous: false, selected_student_file: savedConfig.students, config_output_name: selectedConfig }));
         } else {
           setRuntime(prev => ({ ...prev, config_output_name: selectedConfig }));
         }
+        setError(null);
       } else {
-        alert("Configurazione non valida o vuota.");
+        setError("Configurazione non valida o vuota.");
       }
     } catch (e) {
-      alert("Errore caricamento config");
+      setError(getRequestError(e));
+    }
+  };
+
+  const handleExportPackage = async () => {
+    setIsExportingPackage(true);
+    setExportMessage(null);
+    try {
+      const requestData = {
+        config: buildConfigPayload(config),
+        metadata: packageMetadata
+      };
+      const result = await generateAPI.exportPackage(requestData);
+      const objectUrl = window.URL.createObjectURL(result.blob);
+      const link = document.createElement('a');
+      const safeName = (config.exam.name || 'omrexams')
+        .replace(/[<>:"/\\|?*]/g, '')
+        .trim()
+        .replace(/\s+/g, '-') || 'omrexams';
+      link.href = objectUrl;
+      link.download = `${safeName}-package.zip`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
+      setExportMessage({
+        type: result.warningCount ? 'warning' : 'success',
+        text: result.warningCount
+          ? `Package esportato con ${result.warningCount} avvisi; consulta manifest.json.`
+          : 'Package ZIP esportato.'
+      });
+    } catch (error) {
+      let message = getRequestError(error);
+      if (error.response?.data instanceof Blob) {
+        const body = await error.response.data.text();
+        try {
+          const response = JSON.parse(body);
+          message = typeof response.detail === 'string' ? response.detail : body || message;
+        } catch {
+          message = body || message;
+        }
+      }
+      setExportMessage({ type: 'error', text: message });
+    } finally {
+      setIsExportingPackage(false);
     }
   };
 
   const handleUploadQuestion = async (e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     if (!file) return;
-    await generateAPI.uploadQuestion(file);
-    loadFiles();
+    try {
+      await generateAPI.uploadQuestion(file);
+      await loadFiles();
+      setError(null);
+    } catch (error) {
+      setError(getRequestError(error));
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleUploadStudent = async (e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     if (!file) return;
-    await generateAPI.uploadStudent(file);
-    loadFiles();
+    try {
+      await generateAPI.uploadStudent(file);
+      await loadFiles();
+      setError(null);
+    } catch (error) {
+      setError(getRequestError(error));
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleStart = async () => {
@@ -263,10 +567,10 @@ export default function Generate() {
     if (availableFiles.working_dirs && availableFiles.working_dirs.includes(safeName)) {
       const userChoice = await prompt(
         `La cartella di lavoro "${safeName}" esiste già.
-Puoi decidere di svuotare la cartella esistente e popolarla con i nuovi file, aggiungere i nuovi file alla cartella esistente oppure cambiare nome dell'esame e creare così una nuova cartella`,
+Puoi sostituire i PDF e il JSON della generazione con prefisso "${currentPrefix}" (compresi fascicoli divisi e libretti A3), aggiungere nuovi file con un altro prefisso oppure cambiare nome dell'esame. Configurazioni, immagini, scansioni e file con altri prefissi vengono conservati.`,
         "",
         [
-          { label: "Svuota cartella", value: "overwrite", className: "bg-red-600 text-white hover:bg-red-700" },
+          { label: "Sostituisci output con questo prefisso", value: "overwrite", className: "bg-red-600 text-white hover:bg-red-700" },
           { label: "Aggiungi file alla cartella", value: "append", className: "bg-green-600 text-white hover:bg-green-700" },
           { label: "Annulla (Cambia nome)", value: "cancel", className: "bg-gray-300 text-gray-800 hover:bg-gray-400" }
         ],
@@ -298,30 +602,23 @@ Inserisci un nuovo prefisso per i file:`,
     }
 
     setError(null);
+    setStreamError(null);
+    setCancelError(null);
+    setIsCancelling(false);
+    setTaskId(null);
     setProgress(null);
 
-    
-    const getPayloadConfig = () => {
-      // Create a deep copy to avoid mutating React state
-      const payloadConfig = JSON.parse(JSON.stringify(config));
-      
-      payloadConfig.header = translateToLatex(payloadConfig.header);
-      payloadConfig.preamble = translateToLatex(payloadConfig.preamble);
-      payloadConfig.footer = translateToLatex(payloadConfig.footer);
-
-      if (!payloadConfig.exam.max_questions) delete payloadConfig.exam.max_questions;
-      if (!payloadConfig.exam.max_open_questions) delete payloadConfig.exam.max_open_questions;
-      if (!payloadConfig.exam.page_limits) delete payloadConfig.exam.page_limits;
-      
-      const mappedQuestions = payloadConfig.questions.filter(q => q.from && q.draw).map(q => ({
-        from: q.from,
-        draw: parseInt(q.draw, 10)
-      }));
-      payloadConfig.questions = mappedQuestions.length > 0 ? mappedQuestions : undefined;
-      return payloadConfig;
-    };
-
-    const payloadConfig = getPayloadConfig();
+    let payloadConfig;
+    let studentFilter;
+    let seed;
+    try {
+      payloadConfig = buildConfigPayload(config);
+      studentFilter = runtime.is_anonymous ? undefined : buildStudentFilter(runtime);
+      seed = parseGenerationSeed(config.seed);
+    } catch (e) {
+      setError(e.message);
+      return;
+    }
 
     const reqData = {
       config: payloadConfig,
@@ -331,16 +628,19 @@ Inserisci un nuovo prefisso per i file:`,
       is_anonymous: runtime.is_anonymous,
       num_anonymous_exams: runtime.is_anonymous ? parseInt(runtime.num_anonymous_exams, 10) : undefined,
       selected_student_file: runtime.is_anonymous ? undefined : runtime.selected_student_file,
+      student_filter: studentFilter,
       output_prefix: currentPrefix,
       split: runtime.split ? parseInt(runtime.split, 10) : undefined,
-      seed: parseInt(runtime.seed, 10),
+      seed,
       folded: runtime.folded,
       rotated: runtime.rotated,
-      dyslexia_count: runtime.dyslexia_count ? parseInt(runtime.dyslexia_count, 10) : undefined,
-      clean_working_dir: cleanWorkingDir
+      dyslexia_count: !config.profiles && runtime.dyslexia_count ? parseInt(runtime.dyslexia_count, 10) : undefined,
+      clean_working_dir: cleanWorkingDir,
+      check_overfull: runtime.check_overfull
     };
 
     try {
+      setIsStarting(true);
       const res = await generateAPI.startGeneration(reqData);
       setTaskId(res.task_id);
       setDataDir(res.data_dir);
@@ -353,6 +653,31 @@ Inserisci un nuovo prefisso per i file:`,
           : JSON.stringify(e.response.data.detail);
       }
       setError(errorMsg);
+      if (e.response?.status === 409) {
+        try {
+          const active = await generateAPI.getActiveGeneration();
+          if (active) {
+            setWorkingDir(active.working_dir);
+            setRuntime(prev => ({ ...prev, output_prefix: active.output_prefix }));
+            setTaskId(active.task_id);
+          }
+        } catch (activeError) {
+          setError(`${errorMsg} Impossibile recuperare la generazione attiva: ${getRequestError(activeError)}`);
+        }
+      }
+    } finally {
+      setIsStarting(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    setCancelError(null);
+    setIsCancelling(true);
+    try {
+      await generateAPI.cancelGeneration(taskId);
+    } catch (e) {
+      setCancelError(getRequestError(e));
+      setIsCancelling(false);
     }
   };
 
@@ -373,25 +698,21 @@ Inserisci un nuovo prefisso per i file:`,
       setTestOutputPrefix(currentPrefix);
     }
 
+    let payloadConfig;
+    let seed;
+    try {
+      payloadConfig = buildConfigPayload(config);
+      seed = parseGenerationSeed(config.seed);
+    } catch (e) {
+      setError(e.message);
+      return;
+    }
+
     setError(null);
     setIsTestLoading(true);
     setTestPdfUrl(null);
-
-    const payloadConfig = { ...config };
-    
-    payloadConfig.header = translateToLatex(payloadConfig.header);
-    payloadConfig.preamble = translateToLatex(payloadConfig.preamble);
-    payloadConfig.footer = translateToLatex(payloadConfig.footer);
-
-    if (!payloadConfig.exam.max_questions) delete payloadConfig.exam.max_questions;
-    if (!payloadConfig.exam.max_open_questions) delete payloadConfig.exam.max_open_questions;
-    if (!payloadConfig.exam.page_limits) delete payloadConfig.exam.page_limits;
-    
-    const mappedQuestions = payloadConfig.questions.filter(q => q.from && q.draw).map(q => ({
-      from: q.from,
-      draw: parseInt(q.draw, 10)
-    }));
-    payloadConfig.questions = mappedQuestions.length > 0 ? mappedQuestions : undefined;
+    setTestPdfSeed(null);
+    setTestWarnings([]);
 
     try {
       const reqData = {
@@ -401,12 +722,15 @@ Inserisci un nuovo prefisso per i file:`,
         date: runtime.date,
         is_anonymous: false,
         output_prefix: currentPrefix,
-        seed: parseInt(runtime.seed, 10) || 42,
+        seed,
         folded: runtime.folded,
-        rotated: runtime.rotated
+        rotated: runtime.rotated,
+        check_overfull: runtime.check_overfull
       };
       const res = await generateAPI.testLayout(reqData);
       setTestPdfUrl(res.pdf_url);
+      setTestPdfSeed(seed);
+      setTestWarnings(res.warnings || []);
     } catch (e) {
       let errorMsg = e.message;
       if (e.response?.data?.detail) {
@@ -426,7 +750,7 @@ Inserisci un nuovo prefisso per i file:`,
       <BackButton />
       <HomeButton />
       <div className="max-w-5xl mx-auto p-8 font-sans">
-        <header className="flex justify-between items-center mb-8 border-b pb-4">
+        <header className="flex flex-col md:flex-row md:justify-between md:items-center gap-4 mb-8 border-b pb-4">
           <div className="flex items-center gap-4">
             <div className="bg-blue-100 p-3 rounded-full text-blue-700">
               <FilePlus size={32} />
@@ -436,7 +760,7 @@ Inserisci un nuovo prefisso per i file:`,
               <p className="text-gray-600 mt-1">Genera esami in base alla configurazione fornita.</p>
             </div>
           </div>
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-2">
               <select 
                 className="bg-white/80 backdrop-blur px-3 py-2 rounded-lg shadow-sm border border-gray-200 text-sm focus:outline-none focus:border-blue-400"
@@ -453,19 +777,51 @@ Inserisci un nuovo prefisso per i file:`,
             </div>
             <button 
               onClick={loadConfig} 
-              disabled={!selectedConfig}
+              disabled={!selectedConfig || imageUploads > 0}
               className="bg-white/80 backdrop-blur px-4 py-2 rounded-lg shadow-sm border border-gray-200 hover:border-blue-400 hover:shadow-md transition-all font-medium text-sm disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Precompila configurazione
             </button>
+            <button type="button" disabled={isSavingConfig || imageUploads > 0} className="bg-white px-4 py-2 rounded-lg border font-medium text-sm disabled:opacity-50"
+              onClick={async () => {
+                setError(null);
+                setConfigSaveMessage('');
+                setIsSavingConfig(true);
+                try {
+                  const result = await generateAPI.saveConfig(buildConfigPayload(config));
+                  const files = await generateAPI.getFiles();
+                  setAvailableFiles(files);
+                  setSelectedConfig(result.folder);
+                  setConfigSaveMessage(`Configurazione salvata in ${result.folder}/${result.path}`);
+                } catch (e) {
+                  setError(getRequestError(e));
+                } finally {
+                  setIsSavingConfig(false);
+                }
+              }}>
+              {isSavingConfig ? 'Salvataggio…' : 'Salva configurazione'}
+            </button>
           </div>
+          {configSaveMessage && <p role="status" className="text-sm text-green-700 mt-3">{configSaveMessage}</p>}
         </header>
+
+        {importWarnings.length > 0 && (
+          <div className="mb-6 p-4 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg" role="status">
+            <p className="font-semibold mb-1">Avvisi della configurazione o dell’importazione</p>
+            <ul className="list-disc pl-5 text-sm space-y-1">
+              {importWarnings.map((warning, index) => <li key={`${index}-${warning}`}>{warning}</li>)}
+            </ul>
+          </div>
+        )}
 
         {showTestModal && testPdfUrl && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
             <div className="bg-white rounded-xl shadow-2xl w-full max-w-5xl h-[90vh] flex flex-col overflow-hidden">
               <div className="flex justify-between items-center px-6 py-4 border-b bg-gray-50">
-                <h3 className="text-xl font-bold text-gray-800">Test del layout - anteprima</h3>
+                <div className="flex flex-wrap items-center gap-3">
+                  <h3 className="text-xl font-bold text-gray-800">Test del layout - anteprima</h3>
+                  <span className="text-sm text-gray-600">Seed: {testPdfSeed}</span>
+                </div>
                 <button 
                   onClick={() => setShowTestModal(false)}
                   className="p-2 bg-gray-200 hover:bg-gray-300 rounded-full transition-colors"
@@ -474,6 +830,7 @@ Inserisci un nuovo prefisso per i file:`,
                 </button>
               </div>
               <div className="flex-1 overflow-auto bg-gray-100 p-6">
+                <LayoutWarnings warnings={testWarnings} />
                 <PDFPreview url={testPdfUrl} title="Layout Test" />
               </div>
             </div>
@@ -492,7 +849,7 @@ Inserisci un nuovo prefisso per i file:`,
                   Per generare degli esami è possibile compilare manualmente tutte le sezioni sottostanti, specificando tutte le impostazione desiderate.
                 </p>
                 <p>
-                  In alternativa, è possibile <strong>precompilare</strong> automaticamente tutti i campi (al di fuori dell'eventuale file Excel con le informazioni degli studenti utilizzato) caricando un file di configurazione precedentemente salvato, utilizzando l'apposito menu a tendina posizionato in alto a destra.
+                  In alternativa, è possibile precompilare i campi scegliendo una configurazione salvata oppure importando un YAML o un package ZIP da <strong>Strumenti di ausilio</strong>.
                 </p>
               </div>
             </HelpButton>
@@ -547,18 +904,22 @@ Inserisci un nuovo prefisso per i file:`,
                   <label className="flex items-center text-sm font-medium text-gray-700 mb-1">
                     Seleziona file excel studenti
                     <HelpButton title="Come preparare il file Excel">
-                      <p className="mb-3">Il file Excel deve avere la prima riga dedicata alle <strong>intestazioni delle colonne</strong>.</p>
+                      <p className="mb-3">Il file Excel deve avere una riga con le <strong>intestazioni delle colonne</strong>. Il backend cerca automaticamente il blocco tabellare, saltando le righe preliminari; puoi correggere manualmente l'offset dopo la lettura.</p>
                       <p className="mb-2">Per funzionare correttamente, il sistema deve poter estrapolare questi tre dati per ogni riga:</p>
                       <ul className="list-disc pl-5 mb-4 space-y-1">
                         <li><code className="bg-gray-100 px-1 rounded text-grey-900">id</code> (la matricola o identificativo)</li>
                         <li><code className="bg-gray-100 px-1 rounded text-grey-900">name</code> (il nome)</li>
                         <li><code className="bg-gray-100 px-1 rounded text-grey-900">surname</code> (il cognome)</li>
                       </ul>
-                      <p>Se il tuo file usa parole diverse per le intestazioni (ad esempio "Matricola", "NomeStudente", "CognomeStudente") o presenta colonne aggiuntive basterà specificarlo nella sezione <strong>Mappatura colonne Excel</strong> sottostante</p>
+                      <p>Dopo aver caricato o selezionato l'Excel e letto le intestazioni, compare <strong>Mappatura colonne Excel</strong>: scegli le colonne corrispondenti a id, name e surname.</p>
                     </HelpButton>
                   </label>
                   <div className="flex gap-2">
-                    <select className="flex-1 border p-2 rounded" value={runtime.selected_student_file} onChange={e => setRuntime({...runtime, selected_student_file: e.target.value})}>
+                    <select className="flex-1 border p-2 rounded" value={runtime.selected_student_file} onChange={e => setRuntime({
+                      ...runtime,
+                      selected_student_file: e.target.value,
+                      student_filter_enabled: e.target.value ? runtime.student_filter_enabled : false
+                    })}>
                       <option value="">-- Seleziona --</option>
                       {availableFiles.students.map(f => <option key={f} value={f}>{f}</option>)}
                     </select>
@@ -569,132 +930,396 @@ Inserisci un nuovo prefisso per i file:`,
                   </div>
                 </div>
 
+                <div className="border rounded-lg p-4 bg-blue-50/60">
+                  <label className="flex items-center gap-2 text-sm font-medium text-gray-700">
+                    <input
+                      type="checkbox"
+                      checked={runtime.student_filter_enabled}
+                      onChange={e => setRuntime({ ...runtime, student_filter_enabled: e.target.checked })}
+                      disabled={!runtime.selected_student_file}
+                    />
+                    Filtra gli studenti per una colonna Excel
+                  </label>
+                  <p className="text-xs text-gray-600 mt-1">
+                    Verranno generati esami solo per le righe che soddisfano la condizione. Per versioni diverse nella stessa generazione, usa i profili della configurazione.
+                  </p>
+                  {runtime.student_filter_enabled && (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-4">
+                      <div>
+                        <label className="block text-xs text-gray-600 mb-1">Colonna Excel</label>
+                        <select
+                          aria-label="Colonna Excel del filtro"
+                          className="w-full border p-2 rounded text-sm"
+                          value={matchingStudentColumn(runtime.student_filter_column)}
+                          disabled={columnsLoading || !studentColumns.length}
+                          onChange={e => setRuntime({ ...runtime, student_filter_column: e.target.value })}
+                        >
+                          <option value="">Seleziona colonna</option>
+                          {!studentColumns.includes(matchingStudentColumn(runtime.student_filter_column)) && runtime.student_filter_column && <option value={runtime.student_filter_column} disabled>{runtime.student_filter_column} (non presente)</option>}
+                          {studentColumns.map(column => <option key={column} value={column}>{column}</option>)}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs text-gray-600 mb-1">Condizione</label>
+                        <select
+                          className="w-full border p-2 rounded text-sm"
+                          value={runtime.student_filter_operator}
+                          onChange={e => setRuntime({ ...runtime, student_filter_operator: e.target.value })}
+                        >
+                          <option value="not_empty">Non è vuota</option>
+                          <option value="empty">È vuota</option>
+                          <option value="equals">È uguale a</option>
+                          <option value="contains">Contiene</option>
+                        </select>
+                      </div>
+                      {['equals', 'contains'].includes(runtime.student_filter_operator) && (
+                        <div>
+                          <label className="block text-xs text-gray-600 mb-1">Valore</label>
+                          <input
+                            type="text"
+                            className="w-full border p-2 rounded text-sm"
+                            value={runtime.student_filter_value}
+                            onChange={e => setRuntime({ ...runtime, student_filter_value: e.target.value })}
+                            placeholder="Valore da cercare"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {columnsLoading && <p role="status" className="text-sm text-gray-600">Lettura intestazioni Excel…</p>}
+                {columnsError && <p role="alert" className="text-sm text-red-700">{columnsError}</p>}
+                {runtime.selected_student_file && columnsFile === runtime.selected_student_file && studentColumns.length > 0 && !columnsError && (
                 <div className="border-t pt-4">
                   <h3 className="text-sm font-semibold text-gray-700 mb-3">Mappatura colonne Excel</h3>
+                  <label className="block text-xs text-gray-600 mb-3">
+                    Righe preliminari da saltare (rilevate dalla struttura tabellare)
+                    <input type="number" min="0" className="block w-24 border p-2 rounded mt-1"
+                      value={config.excel.data_marker.skip_rows ?? 0}
+                      onChange={e => setConfig({ ...config, excel: { ...config.excel, data_marker: {
+                        ...config.excel.data_marker, skip_until: '', skip_rows: Number(e.target.value)
+                      } } })} />
+                  </label>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                    {Object.entries(config.excel.fields).map(([key, value]) => {
-                      const isMandatory = ['name', 'surname', 'id'].includes(key);
+                    {[
+                      ['id', 'Matricola'], ['name', 'Nome'], ['surname', 'Cognome'], ['email', 'Email (facoltativa)']
+                    ].map(([key, label]) => {
+                      const value = matchingStudentColumn(config.excel.fields[key]);
                       return (
                         <div key={key}>
-                          <label className="block text-xs text-gray-600 mb-1 capitalize">Colonna {key === 'id' ? 'Matricola' : key}</label>
-                          <div className="flex gap-2">
-                            <input type="text" className="flex-1 border p-2 rounded text-sm" value={value} onChange={e => setConfig({...config, excel: {...config.excel, fields: {...config.excel.fields, [key]: e.target.value}}})} />
-                            {!isMandatory && (
-                              <button className="text-red-500 hover:bg-red-50 px-2 rounded font-bold text-sm" onClick={() => {
-                                const newFields = {...config.excel.fields};
-                                delete newFields[key];
-                                setConfig({...config, excel: {...config.excel, fields: newFields}});
-                              }}>X</button>
-                            )}
-                          </div>
+                          <label className="block text-xs text-gray-600 mb-1">{key} → {key === 'email' ? 'colonna Excel (facoltativa)' : 'colonna Excel'}</label>
+                          <select aria-label={`Colonna Excel per ${key}`} title={label} className="w-full border p-2 rounded text-sm"
+                            value={value} disabled={columnsLoading || !studentColumns.length}
+                            onChange={e => setConfig({...config, excel: {...config.excel, fields: {...config.excel.fields, [key]: e.target.value}}})}>
+                            <option value="">{key === 'email' ? 'Non utilizzata' : 'Seleziona colonna'}</option>
+                            {!studentColumns.includes(value) && value && <option value={value} disabled>{value} (non presente)</option>}
+                            {studentColumns.map(column => <option key={column} value={column}>{column}</option>)}
+                          </select>
                         </div>
                       );
                     })}
                   </div>
-                  <button className="text-sm text-blue-600 hover:underline mt-4 inline-block text-left" onClick={() => {
-                    const newKey = prompt("Inserisci il nome del nuovo parametro (es. email):");
-                    if (newKey && !config.excel.fields[newKey.toLowerCase()]) {
-                      setConfig({...config, excel: {...config.excel, fields: {...config.excel.fields, [newKey.toLowerCase()]: newKey}}});
-                    }
-                  }}>
-                    + Aggiungi colonna personalizzata
-                  </button>
                 </div>
+                )}
               </div>
             )}
           </div>
         </section>
 
         {/* Question Settings section */}
-        <section className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-blue-400 hover:shadow-md transition-all flex flex-col">
-          <div className="flex justify-between items-center border-b pb-2 mb-4">
-            <h2 className="text-xl font-semibold text-gray-700 flex items-center">
-              Impostazioni domande
-              <HelpButton title="Sintassi Markdown delle domande">
-                <div className="space-y-4">
-                  <div>
-                    <p className="font-semibold text-gray-800 mb-2">Il file markdown delle domande può essere creato o modificato attraverso il pulsante <strong>Editor domande</strong> qui a destra, oppure convertito da un file delle domande esportato da Moodle tramite il collegamento <strong>Converti da Moodle</strong>. In alternativa il file markdown pùò essere compilato seguendo le seguenti convenzioni. Esempio pratico:</p>
-                    <pre className="bg-slate-800 text-gray-100 p-3 rounded-lg overflow-x-auto text-sm font-mono leading-relaxed">
-{`---
-## Quale linguaggio viene eseguito nel browser?
-
-- [ ] Java
-- [x] JavaScript
-- [ ] Python
-- [ ] C`}
-                    </pre>
-                  </div>
-                  <div>
-                    <p className="font-semibold text-gray-800 mb-2">Convenzioni strutturali:</p>
-                    <ul className="list-disc pl-5 space-y-2">
-                      <li><code className="bg-gray-100 px-1 rounded text-pink-600 font-bold">[x]</code> indica la risposta corretta</li>
-                      <li><code className="bg-gray-100 px-1 rounded text-pink-600 font-bold">[ ]</code> indica una risposta errata</li>
-                      <li><code className="bg-gray-100 px-1 rounded text-pink-600 font-bold">---</code> funge da separatore tra una domanda e l'altra</li>
-                      <li><code className="bg-gray-100 px-1 rounded text-pink-600 font-bold">##</code> definisce una domanda chiusa (a scelta multipla)</li>
-                      <li><code className="bg-gray-100 px-1 rounded text-pink-600 font-bold">###</code> definisce una domanda aperta</li>
-                      <li><code className="bg-gray-100 px-1 rounded text-pink-600 font-bold">\vspace{'{'}-0.3cm{'}'}</code> sceglie di quanto avvicinare le linee per la risposta al testo di una domanda aperta</li>
-                      <li><code className="bg-gray-100 px-1 rounded text-pink-600 font-bold">{'{'}lines:2cm{'}'}</code> definisce lo spazio da lasciare per rispondere ad una domanda aperta</li>
-                      <li>È possibile avere domande con più risposte corrette</li>
-                    </ul>
-                  </div>
+        <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
+          <label className="font-semibold flex items-center gap-2">
+            <input type="checkbox" checked={Boolean(config.profiles)} onChange={e => {
+              const updated = { ...config };
+              if (e.target.checked) {
+                updated.profiles = {
+                  'Variante 1': { questions: structuredClone(config.questions) },
+                  'Variante 2': { questions: structuredClone(config.questions) }
+                };
+                updated.profile_selector = {
+                  default: 'Variante 1',
+                  rules: [{
+                    column: studentColumns.find(column => column.toLowerCase() === 'misure compensative') || 'Misure Compensative',
+                    operator: 'not_empty', profile: 'Variante 2'
+                  }]
+                };
+              } else {
+                delete updated.profiles;
+                delete updated.profile_selector;
+              }
+              setConfig(updated);
+            }} />
+            Usa varianti selezionate da un metadato Excel
+          </label>
+          <p className="text-sm text-gray-600 mt-2">
+            Il backend salva impostazioni comuni e seed in config/config.yaml, varianti in config/variants/
+            e header, footer e preambolo in config/templates/. I template si modificano nei rispettivi editor.
+          </p>
+        </section>
+        {config.profiles && config.profile_selector && (
+          <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
+            <h2 className="text-xl font-semibold text-gray-700 mb-4">Selezione varianti da Excel</h2>
+            <p className="text-sm text-gray-600 mb-4">
+              Le condizioni vengono valutate dall'alto verso il basso: alla prima corrispondenza si assegna la variante e ci si ferma.
+              La variante predefinita è <strong>{config.profile_selector.default}</strong>, scelta nel suo tab sotto Impostazioni domande.
+              Gli esami anonimi la usano sempre; con le condizioni ordinate, anche gli studenti senza corrispondenza.
+              L'anteprima include tutti i file, con il layout generale.
+            </p>
+            <div className="space-y-2 mb-5">
+              {profileNames.map(name => (
+                <div key={name} className="flex items-center justify-between gap-3 border rounded p-3">
+                  <span className="font-medium">{name}{config.profile_selector.default === name && ' (predefinita)'}</span>
+                  <button type="button" className="text-blue-600 text-sm" aria-label={`Rinomina ${name}`} onClick={async () => {
+                    const value = await prompt(`Nuovo nome per "${name}":`);
+                    if (value === null) return;
+                    try {
+                      setConfig(renameVariant(config, name, value));
+                      if (activeProfile === name) setSelectedProfile(value.trim());
+                    } catch (e) {
+                      setError(getRequestError(e));
+                    }
+                  }}>Rinomina</button>
                 </div>
-              </HelpButton>
-            </h2>
-            <div className="flex gap-2">
-              <Link to="/questions" className="text-sm bg-indigo-50 text-indigo-600 px-3 py-1 rounded hover:bg-indigo-100 flex items-center gap-1 font-medium transition-colors">
-                <FileEdit size={16} /> Editor domande
-              </Link>
-              <Link to="/moodle" className="text-sm bg-teal-50 text-teal-600 px-3 py-1 rounded hover:bg-teal-100 flex items-center gap-1 font-medium transition-colors">
-                <Library size={16} /> Converti da Moodle
-              </Link>
-              <label className="text-sm bg-blue-50 text-blue-600 px-3 py-1 rounded cursor-pointer hover:bg-blue-100 flex items-center gap-1 transition-colors">
-                <Upload size={16} /> Carica file .md
-                <input type="file" accept=".md" className="hidden" onChange={handleUploadQuestion} />
-              </label>
+              ))}
+            </div>
+            {config.profile_selector.rules == null ? (
+              <div className="bg-amber-50 border rounded p-3 text-sm">
+                <p className="mb-2">Questa configurazione usa le associazioni del formato precedente. La conversione conserva le associazioni specifiche prima della condizione generale; le righe senza corrispondenza useranno la variante predefinita.</p>
+                <button type="button" className="text-blue-600" onClick={() => setConfig({
+                  ...config, profile_selector: orderedSelector(config.profile_selector)
+                })}>Converti in condizioni ordinate</button>
+              </div>
+            ) : !runtime.selected_student_file || columnsFile !== runtime.selected_student_file || !studentColumns.length ? (
+              <p className="text-sm text-gray-600">Carica o seleziona un Excel per scegliere le colonne delle condizioni.</p>
+            ) : (
+              <div className="space-y-3">
+                {config.profile_selector.rules.map((rule, index) => {
+                  const update = patch => setConfig({ ...config, profile_selector: {
+                    ...config.profile_selector, rules: config.profile_selector.rules.map((entry, i) => i === index ? { ...entry, ...patch } : entry)
+                  } });
+                  const move = direction => {
+                    const rules = [...config.profile_selector.rules];
+                    [rules[index], rules[index + direction]] = [rules[index + direction], rules[index]];
+                    setConfig({ ...config, profile_selector: { ...config.profile_selector, rules } });
+                  };
+                  return (
+                    <div key={index} className="border rounded p-3 flex flex-wrap items-end gap-3">
+                      <span className="self-center font-semibold">{index + 1}.</span>
+                      <label className="flex-1 min-w-40 text-sm">Colonna Excel
+                        <select aria-label={`Colonna condizione ${index + 1}`} className="block w-full border p-2 rounded mt-1"
+                          value={matchingStudentColumn(rule.column)} disabled={columnsLoading}
+                          onChange={e => update({ column: e.target.value })}>
+                          <option value="">Seleziona colonna</option>
+                          {!studentColumns.includes(matchingStudentColumn(rule.column)) && rule.column && <option value={rule.column} disabled>{rule.column} (non presente)</option>}
+                          {studentColumns.map(column => <option key={column} value={column}>{column}</option>)}
+                        </select>
+                      </label>
+                      <label className="text-sm">Condizione
+                        <select aria-label={`Operatore condizione ${index + 1}`} className="block border p-2 rounded mt-1"
+                          value={rule.operator} onChange={e => update({ operator: e.target.value })}>
+                          <option value="not_empty">Non è vuota</option><option value="empty">È vuota</option>
+                          <option value="equals">È uguale a</option><option value="contains">Contiene</option>
+                        </select>
+                      </label>
+                      {['equals', 'contains'].includes(rule.operator) && (
+                        <label className="text-sm">Valore
+                          <input aria-label={`Valore condizione ${index + 1}`} className="block w-40 border p-2 rounded mt-1"
+                            value={rule.value ?? ''} onChange={e => update({ value: e.target.value })} />
+                        </label>
+                      )}
+                      <label className="text-sm">Variante
+                        <select aria-label={`Variante condizione ${index + 1}`} className="block border p-2 rounded mt-1"
+                          value={rule.profile} onChange={e => update({ profile: e.target.value })}>
+                          {profileNames.map(name => <option key={name} value={name}>{name}</option>)}
+                        </select>
+                      </label>
+                      <button type="button" className="text-blue-600 disabled:text-gray-400" disabled={index === 0}
+                        aria-label={`Sposta condizione ${index + 1} in alto`} onClick={() => move(-1)}>Su</button>
+                      <button type="button" className="text-blue-600 disabled:text-gray-400" disabled={index === config.profile_selector.rules.length - 1}
+                        aria-label={`Sposta condizione ${index + 1} in basso`} onClick={() => move(1)}>Giù</button>
+                      <button type="button" className="text-red-600" aria-label={`Elimina condizione ${index + 1}`} onClick={() => setConfig({
+                        ...config, profile_selector: { ...config.profile_selector, rules: config.profile_selector.rules.filter((_, i) => i !== index) }
+                      })}>Elimina</button>
+                    </div>
+                  );
+                })}
+                <button type="button" className="text-blue-600 text-sm" disabled={columnsLoading} onClick={() => setConfig({
+                  ...config, profile_selector: { ...config.profile_selector, rules: [...config.profile_selector.rules, {
+                    column: studentColumns.find(column => column.toLowerCase() === 'misure compensative') ?? studentColumns[0],
+                    operator: 'not_empty', profile: config.profile_selector.default
+                  }] }
+                })}>Aggiungi condizione</button>
+              </div>
+            )}
+          </section>
+        )}
+        {config.profiles && config.profile_selector && (
+          <section className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-blue-400 hover:shadow-md transition-all">
+            <div role="tablist" aria-label="Varianti delle domande" className="flex gap-2 overflow-x-auto border-b mb-4">
+              {profileNames.map((name, index) => (
+                <button key={name} type="button" role="tab" id={`question-profile-tab-${index}`}
+                  aria-controls={`question-profile-panel-${index}`} aria-selected={activeProfile === name}
+                  tabIndex={activeProfile === name ? 0 : -1}
+                  className={`shrink-0 px-4 py-2 border-b-2 font-medium ${activeProfile === name ? 'border-blue-600 text-blue-700' : 'border-transparent text-gray-600 hover:text-blue-700'}`}
+                  onClick={() => setSelectedProfile(name)}
+                  onKeyDown={e => {
+                    let next;
+                    if (e.key === 'ArrowRight') next = (index + 1) % profileNames.length;
+                    else if (e.key === 'ArrowLeft') next = (index + profileNames.length - 1) % profileNames.length;
+                    else if (e.key === 'Home') next = 0;
+                    else if (e.key === 'End') next = profileNames.length - 1;
+                    else return;
+                    e.preventDefault();
+                    setSelectedProfile(profileNames[next]);
+                    e.currentTarget.parentElement.querySelectorAll('[role="tab"]')[next].focus();
+                  }}>{name}</button>
+              ))}
+            </div>
+            {Object.entries(config.profiles).map(([name, profile], index) => activeProfile === name && (
+              <div key={name} role="tabpanel" id={`question-profile-panel-${index}`}
+                aria-labelledby={`question-profile-tab-${index}`} tabIndex={0}>
+                <div className="flex justify-between items-center mb-3">
+                  <h3 className="font-semibold">{name}</h3>
+                  <button type="button" className="text-red-600 text-sm disabled:text-gray-400"
+                    disabled={config.profile_selector.default === name || config.profile_selector.non_empty === name || Object.values(config.profile_selector.mapping || {}).includes(name) || config.profile_selector.rules?.some(rule => rule.profile === name)}
+                    title="Rimuovi prima le condizioni Excel e cambia la variante predefinita"
+                    onClick={e => {
+                      e.stopPropagation();
+                      const profiles = { ...config.profiles };
+                      delete profiles[name];
+                      setConfig({ ...config, profiles });
+                    }}>Elimina variante</button>
+                </div>
+                <QuestionSettings questions={profile.questions ?? config.questions} files={availableFiles.questions}
+                  variant={name} onUpload={handleUploadQuestion}
+                  onChange={questions => setConfig({ ...config, profiles: { ...config.profiles, [name]: { ...profile, questions } } })} />
+                <label className="flex items-center gap-2 text-sm mt-4 mb-2">
+                  <input type="radio" name="default-variant" aria-label={`Usa ${name} come variante predefinita`}
+                    checked={config.profile_selector.default === name} onChange={() => setConfig({
+                      ...config, profile_selector: { ...config.profile_selector, default: name }
+                    })} />
+                  Usa questa variante come predefinita
+                </label>
+                <p className="text-xs text-gray-600 mb-4">Viene usata per esami anonimi e, con le condizioni ordinate, per gli studenti senza corrispondenza.</p>
+                <div className="mb-3">
+                    <label className="text-sm">Totale massimo di domande per {name}
+                      <input type="number" min="1" placeholder="Nessun limite aggiuntivo" className="w-full border p-2 rounded mt-1"
+                        value={profile.exam?.max_total_questions ?? ''} onChange={e => {
+                          const exam = { ...profile.exam };
+                          if (e.target.value === '') delete exam.max_total_questions;
+                          else exam.max_total_questions = Number(e.target.value);
+                          setConfig({ ...config, profiles: { ...config.profiles, [name]: { ...profile, exam } } });
+                        }} />
+                    </label>
+                </div>
+                <p className="text-xs text-gray-600 mb-3">Il totale comprende domande chiuse e aperte; vengono mantenute prima le chiuse, poi le aperte fino al limite.</p>
+                {[
+                  ['easyreading', 'EasyReading'], ['dyslexia', 'Modalità dislessia (layout e font EasyReading)']
+                ].map(([key, label]) => {
+                  const current = profile[key];
+                  return <label key={key} className="block text-sm mb-2">
+                  {label} per {name}
+                  <select className="w-full border p-2 rounded mt-1" value={current === undefined ? 'inherit' : String(current)}
+                    onChange={e => {
+                      const updated = { ...profile };
+                      if (e.target.value === 'inherit') delete updated[key];
+                      else updated[key] = e.target.value === 'true';
+                      setConfig({ ...config, profiles: { ...config.profiles, [name]: updated } });
+                    }}>
+                    <option value="inherit">Usa l'impostazione generale</option>
+                    <option value="true">Attivo</option>
+                    <option value="false">Disattivo</option>
+                  </select>
+                </label>;
+                })}
+              </div>
+            ))}
+            <button type="button" className="text-blue-600 font-medium mt-3" onClick={async () => {
+              const name = await prompt('Nome della nuova variante:');
+              if (name === null) return;
+              if (!name.trim() || Object.hasOwn(config.profiles, name.trim())) {
+                setError('Indica un nome di variante non vuoto e non già presente.');
+                return;
+              }
+              setConfig({ ...config, profiles: { ...config.profiles, [name.trim()]: { questions: [] } } });
+              setSelectedProfile(name.trim());
+            }}>Aggiungi variante</button>
+          </section>
+        )}
+        {!config.profiles && (
+        <section className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-blue-400 hover:shadow-md transition-all flex flex-col">
+          <QuestionSettings questions={config.questions} files={availableFiles.questions}
+            onUpload={handleUploadQuestion} onChange={questions => setConfig({ ...config, questions })} />
+        </section>
+        )}
+
+        <section className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-blue-400 hover:shadow-md transition-all flex flex-col">
+          <h2 className="text-xl font-semibold mb-2 text-gray-700 border-b pb-2">Esporta package ZIP</h2>
+          <p className="text-sm text-gray-600 mb-4">
+            Esporta la configurazione corrente e tutta la libreria di domande, immagini e allegati supportati. Il package include un manifest con versione, data, titolo, metadati e hash dei file; non include studenti o risultati.
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Corso o materia</label>
+              <input
+                type="text"
+                maxLength="500"
+                className="w-full border p-2 rounded"
+                value={packageMetadata.course}
+                onChange={e => setPackageMetadata(prev => ({ ...prev, course: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Autore</label>
+              <input
+                type="text"
+                maxLength="500"
+                className="w-full border p-2 rounded"
+                value={packageMetadata.author}
+                onChange={e => setPackageMetadata(prev => ({ ...prev, author: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Descrizione del compito</label>
+              <textarea
+                maxLength="4000"
+                rows="3"
+                className="w-full border p-2 rounded"
+                value={packageMetadata.description}
+                onChange={e => setPackageMetadata(prev => ({ ...prev, description: e.target.value }))}
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">Note</label>
+              <textarea
+                maxLength="4000"
+                rows="3"
+                className="w-full border p-2 rounded"
+                value={packageMetadata.notes}
+                onChange={e => setPackageMetadata(prev => ({ ...prev, notes: e.target.value }))}
+              />
             </div>
           </div>
-          
-          {config.questions.length > 0 && (
-            <div className="flex gap-4 mb-2 px-1">
-              <label className="flex-1 text-sm font-medium text-gray-700">File delle domande</label>
-              <label className="w-48 text-sm font-medium text-gray-700 flex items-center">
-                Domande da estrarre
-                <HelpButton title="Estrazione delle domande">
-                  <p className="mb-3">Il numero di domande indicato si riferisce <strong>sia alle domande a scelta multipla che alle domande aperte</strong>. Questo vuol dire che impostando n domande da estrarre verranno aggiunte all'esame n domande chiuse seguite da n domande aperte.</p>
-                  <p className="mb-3">Per limitare il numero di domande chiuse o domande aperte è possibile selezionare le caselle "Numero max domande aperte" e "Numero max domande chiuse" nella sezione delle <strong>impostazioni aggiuntive</strong> sottostante.</p>
-                  <div className="bg-blue-50 border border-blue-100 p-3 rounded mt-2">
-                    <p className="text-sm text-blue-800">Valutare di tenere le domande chiuse e quelle aperte separate in due file <code>.md</code> distinti.</p>
-                  </div>
-                </HelpButton>
-              </label>
-              <div className="w-8"></div>
-            </div>
-          )}
-
-          {config.questions.map((q, idx) => (
-            <div key={idx} className="flex gap-4 mb-2 items-center">
-              <select className="flex-1 border p-2 rounded" value={q.from} onChange={e => {
-                const newQ = [...config.questions];
-                newQ[idx].from = e.target.value;
-                setConfig({...config, questions: newQ});
-              }}>
-                <option value="">-- Seleziona file markdown --</option>
-                {availableFiles.questions.map(f => <option key={f} value={f}>{f}</option>)}
-              </select>
-              <input type="number" placeholder="Quante estrarne?" className="w-48 border p-2 rounded" value={q.draw || ''} onChange={e => {
-                const newQ = [...config.questions];
-                newQ[idx].draw = e.target.value;
-                setConfig({...config, questions: newQ});
-              }} />
-              <button className="text-red-500 hover:bg-red-50 p-2 rounded" onClick={() => {
-                const newQ = config.questions.filter((_, i) => i !== idx);
-                setConfig({...config, questions: newQ});
-              }}>X</button>
-            </div>
-          ))}
-          <button className="text-sm text-blue-600 hover:underline mt-2 inline-block text-left" onClick={() => setConfig({...config, questions: [...config.questions, {from: '', draw: 1}]})}>
-            + Aggiungi file delle domande
-          </button>
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={handleExportPackage}
+              disabled={isExportingPackage || imageUploads > 0}
+              className="flex items-center gap-2 bg-indigo-600 text-white px-5 py-2 rounded-lg font-semibold hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <Download size={18} />
+              {isExportingPackage ? 'Preparazione ZIP…' : 'Esporta package'}
+            </button>
+            {exportMessage && (
+              <p
+                role={exportMessage.type === 'error' ? 'alert' : 'status'}
+                className={`text-sm ${exportMessage.type === 'error' ? 'text-red-600' : exportMessage.type === 'warning' ? 'text-amber-700' : 'text-green-700'}`}
+              >
+                {exportMessage.text}
+              </p>
+            )}
+          </div>
         </section>
 
         {/* Additional settings section */}
@@ -713,16 +1338,36 @@ Inserisci un nuovo prefisso per i file:`,
               <input type="checkbox" className="mr-2" checked={config.exam.separate_open_questions || false} onChange={e => setConfig({...config, exam: {...config.exam, separate_open_questions: e.target.checked}})} />
               <label className="text-sm text-gray-600">Domande chiuse e aperte in pagine differenti</label>
             </div>
+            <div className="flex flex-col gap-1">
+              <label htmlFor="generation-seed" className="text-sm text-gray-600">Seed per la generazione</label>
+              <input
+                id="generation-seed"
+                type="number"
+                step="1"
+                className="w-48 border p-1 rounded text-sm"
+                value={config.seed}
+                onChange={e => setConfig({...config, seed: e.target.value})}
+              />
+              <span className="text-xs text-gray-500">Salvato nella configurazione. Riutilizza lo stesso seed per riprodurre estrazioni e permutazioni.</span>
+            </div>
+            <div className="flex items-center">
+              <input type="checkbox" className="mr-2" checked={config.easyreading} onChange={e => setConfig({...config, easyreading: e.target.checked})} />
+              <label className="text-sm text-gray-600 mr-2">Usa il font EasyReading</label>
+            </div>
             <div className="flex items-center">
               <input type="checkbox" className="mr-2" checked={config.dyslexia} onChange={e => setConfig({...config, dyslexia: e.target.checked})} />
-              <label className="text-sm text-gray-600 mr-2">Modalità dislessia</label>
-              {config.dyslexia && (
+              <label className="text-sm text-gray-600 mr-2">Modalità dislessia (layout e font EasyReading)</label>
+              {config.dyslexia && !config.profiles && (
                 <input type="number" min="1" placeholder="Quanti esami? (vuoto = tutti)" className="w-48 border p-1 rounded text-sm" value={runtime.dyslexia_count} onChange={e => setRuntime({...runtime, dyslexia_count: e.target.value})} />
               )}
             </div>
             <div className="flex items-center">
               <input type="checkbox" className="mr-2" checked={config.choices?.circled || false} onChange={e => setConfig({...config, choices: {...(config.choices || {}), circled: e.target.checked}})} />
               <label className="text-sm text-gray-600">Cerchia opzioni di risposta</label>
+            </div>
+            <div className="flex items-center">
+              <input type="checkbox" className="mr-2" checked={config.choices?.oneparchoices || false} onChange={e => setConfig({...config, choices: {...(config.choices || {}), oneparchoices: e.target.checked}})} />
+              <label className="text-sm text-gray-600">Opzioni di risposta su una riga</label>
             </div>
             
             <div className="flex items-center gap-2">
@@ -763,8 +1408,9 @@ Inserisci un nuovo prefisso per i file:`,
               <label className="block text-sm text-gray-600 mb-1">Formato carta</label>
               <select className="w-full md:w-1/2 border p-2 rounded" value={config.paper} onChange={e => setConfig(prev => ({...prev, paper: e.target.value}))}>
                 <option value="A4">A4</option>
-                <option value="A3">A3</option>
+                <option value="A3">Libretto A3</option>
               </select>
+              {config.paper === 'A3' && <p className="mt-1 text-sm text-gray-500">Genera prima il PDF A4 e prepara automaticamente una copia come libretto A3.</p>}
             </div>
             
             <div className="mt-2 md:col-span-2">
@@ -829,8 +1475,17 @@ Inserisci un nuovo prefisso per i file:`,
             </HelpButton>
           </h2>
           <p className="text-sm text-gray-500 mb-6">Personalizza la testata, le istruzioni e il piè di pagina visualizzando l'anteprima in tempo reale.</p>
-          <HeaderFooterEditor config={config} setConfig={setConfig} />
+          <HeaderFooterEditor config={config} setConfig={setConfig} onUploadStateChange={onImageUploadStateChange} />
         </section>
+
+        <label className="flex items-start gap-3 bg-white p-4 rounded-xl border border-gray-200 text-gray-700">
+          <input type="checkbox" className="mt-1 h-5 w-5" checked={runtime.check_overfull}
+            onChange={e => setRuntime(prev => ({ ...prev, check_overfull: e.target.checked }))} />
+          <span>
+            <span className="font-semibold block">Segnala possibili sconfinamenti nell'area di lettura ottica</span>
+            <span className="text-sm text-gray-500">Analizza gli overfull del log LaTeX nel prossimo test o generazione.</span>
+          </span>
+        </label>
 
         {/* Layout Test */}
         <section className="group bg-white p-6 rounded-xl shadow-sm border border-gray-300 hover:border-blue-400 hover:shadow-md transition-all flex flex-col md:flex-row justify-between items-center gap-6">
@@ -841,7 +1496,7 @@ Inserisci un nuovo prefisso per i file:`,
             </p>
             <button
               onClick={handleTestLayout}
-              disabled={isTestLoading || (config.questions.filter(q => q.draw > 0).length === 0)}
+              disabled={isTestLoading || !hasQuestionRules || imageUploads > 0}
               className="px-6 py-2.5 bg-blue-600 text-white rounded-lg font-semibold shadow-sm hover:bg-blue-700 focus:ring-4 focus:ring-blue-300 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
             >
               {isTestLoading ? (
@@ -870,25 +1525,19 @@ Inserisci un nuovo prefisso per i file:`,
         </section>
 
         {/* Submit */}
-        {(!taskId || (progress && (progress.completed || progress.error)) || error) && (
+        {(!taskId || progress?.completed) && (
           <div className="flex items-center justify-between bg-gray-50 p-6 rounded-xl border border-gray-200">
             <div className="flex items-center gap-4">
               <div className="flex items-center">
-                <input type="checkbox" className="mr-2 h-5 w-5" checked={runtime.save_config} onChange={e => {
-                  setRuntime({...runtime, save_config: e.target.checked, config_output_name: e.target.checked ? (runtime.config_output_name || selectedConfig || `${runtime.output_prefix}_config.yaml`) : ''});
-                }} />
-                <label className="font-medium text-gray-700">Salva configurazione</label>
+                <input type="checkbox" className="mr-2 h-5 w-5" checked={runtime.save_config}
+                  onChange={e => setRuntime({...runtime, save_config: e.target.checked})} />
+                <label className="font-medium text-gray-700">Salva configurazione in config/config.yaml</label>
               </div>
-              {runtime.save_config && (
-                <div className="flex items-center">
-                  <label className="text-sm text-gray-600 mr-2">Nome file:</label>
-                  <input type="text" className="border p-1 rounded text-sm w-48" value={runtime.config_output_name} onChange={e => setRuntime({...runtime, config_output_name: e.target.value})} placeholder="nome_config.yaml" />
-                </div>
-              )}
             </div>
             <button 
               onClick={handleStart}
-              className="flex items-center gap-2 bg-blue-600 text-white px-6 py-3 rounded-lg font-bold hover:bg-blue-700 transition-colors"
+              disabled={imageUploads > 0 || isStarting || isCheckingActive || (!runtime.is_anonymous && Boolean(runtime.selected_student_file) && (columnsLoading || Boolean(columnsError) || columnsFile !== runtime.selected_student_file))}
+              className="flex items-center gap-2 bg-blue-600 text-white px-6 py-3 rounded-lg font-bold hover:bg-blue-700 transition-colors disabled:opacity-50"
             >
               <Play size={20} /> Avvia generazione
             </button>
@@ -897,15 +1546,31 @@ Inserisci un nuovo prefisso per i file:`,
 
         {/* Progress Bar, Errors and Preview */}
         {error && <div className="p-4 mt-6 bg-red-100 text-red-700 rounded-lg">{error}</div>}
+        {streamError && <div className="p-4 mt-6 bg-red-100 text-red-700 rounded-lg">{streamError}</div>}
         
-        {taskId && progress && (
+        {taskId && (
           <div className="mt-6 p-6 bg-blue-50 rounded-xl border border-blue-100">
             <h2 className="text-xl font-bold text-blue-800 mb-2">Stato Generazione</h2>
             <div className="w-full bg-blue-200 rounded-full h-4 mb-2">
-              <div className="bg-blue-600 h-4 rounded-full transition-all duration-500" style={{ width: `${(progress.progress / progress.total) * 100}%` }}></div>
+              <div className="bg-blue-600 h-4 rounded-full transition-all duration-500" style={{ width: `${progress?.total ? (progress.progress / progress.total) * 100 : 0}%` }}></div>
             </div>
-            <p className="text-blue-700">{progress.message} ({progress.progress} / {progress.total})</p>
-            {progress.completed && !progress.error && (
+            <p className="text-blue-700">{progress ? `${progress.message} (${progress.progress} / ${progress.total})` : 'Inizializzazione...'}</p>
+            {!progress?.completed && (
+              <button
+                type="button"
+                onClick={handleCancel}
+                disabled={isCancelling || progress?.status === 'Cancelling'}
+                className="mt-4 flex items-center gap-2 bg-red-600 text-white px-4 py-2 rounded-lg font-bold hover:bg-red-700 disabled:opacity-50"
+              >
+                <Square size={18} /> {isCancelling || progress?.status === 'Cancelling' ? 'Interruzione in corso...' : 'Blocca generazione'}
+              </button>
+            )}
+            {cancelError && <p className="text-red-600 mt-2">{cancelError}</p>}
+            <LayoutWarnings warnings={progress?.warnings} truncated={progress?.warnings_truncated} />
+            {progress?.status === 'Cancelled' && (
+              <p className="text-orange-700 font-bold mt-4">Generazione interrotta. I file già creati potrebbero essere incompleti.</p>
+            )}
+            {progress?.completed && progress.status !== 'Cancelled' && !progress.error && (
               <div className="mt-4">
                 <p className="text-green-600 font-bold mb-4"><CheckCircle2 className="inline mr-1" /> Generazione Completata!</p>
                 <p className="text-gray-800 mb-4 bg-white p-4 rounded border border-gray-200 shadow-sm">
@@ -933,7 +1598,7 @@ Inserisci un nuovo prefisso per i file:`,
                 </div>
               </div>
             )}
-            {progress.error && <p className="text-red-600 font-bold mt-2"><AlertCircle className="inline mr-1" /> Errore: {progress.error}</p>}
+            {progress?.error && <p className="text-red-600 font-bold mt-2"><AlertCircle className="inline mr-1" /> Errore: {progress.error}</p>}
           </div>
         )}
 

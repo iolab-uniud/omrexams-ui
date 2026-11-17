@@ -19,7 +19,10 @@ def list_questions():
     """Elenca tutti i file markdown nella cartella questions/"""
     if not os.path.exists(QUESTIONS_DIR):
         return {"files": []}
-    files = [os.path.basename(f) for f in glob.glob(os.path.join(QUESTIONS_DIR, "*.md"))]
+    files = [
+        os.path.relpath(f, QUESTIONS_DIR).replace(os.sep, "/")
+        for f in glob.glob(os.path.join(QUESTIONS_DIR, "**", "*.md"), recursive=True)
+    ]
     return {"files": files}
 
 @router.get("/xml_files")

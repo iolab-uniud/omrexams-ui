@@ -1,0 +1,29 @@
+exam:
+  max_total_questions: 14
+questions:
+- from: import_3069d324e34f/01_notazione_posizionale.md
+  draw: 1
+- from: import_3069d324e34f/02_codifica_interi.md
+  draw: 1
+- from: import_3069d324e34f/03_codifica_reali.md
+  draw: 1
+- from: import_3069d324e34f/04_operazioni_in_ca2.md
+  draw: 2
+- from: import_3069d324e34f/05_codifica_dei_testi.md
+  draw: 1
+- from: import_3069d324e34f/06a_programmazione_strutturata.md
+  draw: 1
+- from: import_3069d324e34f/07_algoritmi.md
+  draw: 1
+- from: import_3069d324e34f/08_linguaggio_C_tipi_e_costanti.md
+  draw: 1
+- from: import_3069d324e34f/09_linguaggio_C_programmi.md
+  draw: 1
+- from: import_3069d324e34f/10_linguaggio_C_funzioni_e_puntatori.md
+  draw: 1
+- from: import_3069d324e34f/11_linguaggio C_funzioni_e_ricorsione.md
+  draw: 1
+- from: import_3069d324e34f/12_linguaggio C_vettori.md
+  draw: 1
+- from: import_3069d324e34f/06b_programmazione_strutturata_e_linguaggio_C.md
+  draw: 1

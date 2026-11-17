@@ -1,0 +1,1 @@
+\textbf{Fondamenti di Programmazione – Strutture Dati e Algoritmi } \newline \textit{Prova Parziale del \thedate} \newline \thematriculationno, \thestudent \newline Durata: 70 minuti
