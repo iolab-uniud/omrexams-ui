@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { FilePlus, FileText, ScanText, CheckCircle, FileOutput, Library, ClipboardEdit, Archive, Trash2, FileEdit, Upload } from 'lucide-react';
+import { FilePlus, FileText, ScanText, CheckCircle, FileOutput, Library, ClipboardEdit, Archive, Trash2, FileEdit, Upload, Search } from 'lucide-react';
 
 export default function Dashboard() {
   return (
@@ -41,6 +41,14 @@ export default function Dashboard() {
             </div>
             <h3 className="text-lg font-semibold text-gray-800 mb-2">Verifica manuale</h3>
             <p className="text-sm text-gray-500">Gestisci gli esami dubbi e correggi forzatamente le correzioni automatiche.</p>
+          </Link>
+
+          <Link to="/corrected-exams" className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-cyan-400 hover:shadow-md transition-all flex flex-col items-center text-center">
+            <div className="bg-cyan-50 text-cyan-600 p-4 rounded-full mb-4 group-hover:scale-110 transition-transform">
+              <Search size={32} />
+            </div>
+            <h3 className="text-lg font-semibold text-gray-800 mb-2">Consulta esami corretti</h3>
+            <p className="text-sm text-gray-500">Cerca per matricola o nome e visualizza l’esame corretto nel PDF indicizzato.</p>
           </Link>
 
           <Link to="/mark" className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-orange-400 hover:shadow-md transition-all flex flex-col items-center text-center">

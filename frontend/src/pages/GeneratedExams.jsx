@@ -3,6 +3,7 @@ import { Download, ExternalLink, FileText, RefreshCw } from 'lucide-react';
 import { dashboardAPI } from '../api/client';
 import BackButton from '../components/BackButton';
 import HomeButton from '../components/HomeButton';
+import StopTaskButton from '../components/StopTaskButton';
 import { getDistributionFileInfo } from '../utils/distributionFilenames';
 
 function TaskProgressBox({ status, fallback, onStop, stopping }) {
@@ -14,14 +15,7 @@ function TaskProgressBox({ status, fallback, onStop, stopping }) {
       <div className="flex items-center justify-between gap-4">
         <span>{status ? `${status.message} (${status.progress} / ${status.total})` : fallback}</span>
         {onStop && (
-          <button
-            type="button"
-            onClick={onStop}
-            disabled={stopping}
-            className="shrink-0 px-3 py-1 rounded-md border border-red-300 text-red-700 hover:bg-red-100 disabled:opacity-50"
-          >
-            {stopping ? 'Interruzione...' : 'Interrompi'}
-          </button>
+          <StopTaskButton onStop={onStop} stopping={stopping || status?.cancel_requested} label="Interrompi" />
         )}
       </div>
       <div className="mt-3 bg-blue-100 rounded-full h-3 overflow-hidden">
@@ -47,7 +41,7 @@ export default function GeneratedExams() {
   const [distributionStatus, setDistributionStatus] = useState(null);
   const [distributionError, setDistributionError] = useState(null);
   const [startingDistribution, setStartingDistribution] = useState(false);
-  const [cancellingDistribution, setCancellingDistribution] = useState(false);
+  const [stoppingTask, setStoppingTask] = useState(null);
   const [halfRow, setHalfRow] = useState(6);
 
   const loadPdfs = async () => {
@@ -91,10 +85,7 @@ export default function GeneratedExams() {
         task: distributionTask,
         getStatus: dashboardAPI.getDistributionStatus,
         setStatus: setDistributionStatus,
-        setTask: (value) => {
-          setDistributionTask(value);
-          if (value === null) setCancellingDistribution(false);
-        },
+        setTask: setDistributionTask,
         setError: setDistributionError,
         errorPrefix: 'Impossibile controllare la preparazione delle mazzette',
         reload: true,
@@ -111,15 +102,21 @@ export default function GeneratedExams() {
         kind.setStatus(status);
         if (status.completed) {
           kind.setTask(null);
+          setStoppingTask(null);
           if (status.error) kind.setError(status.error);
-          else if (kind.reload) loadPdfs();
+          else if (kind.reload && status.status !== 'Cancelled') loadPdfs();
         } else {
           timer = window.setTimeout(check, 1500);
         }
       } catch (err) {
         if (active) {
           kind.setError(`${kind.errorPrefix}: ${err.response?.data?.detail || err.message}`);
-          kind.setTask(null);
+          if (err.response?.status === 404) {
+            kind.setTask(null);
+            setStoppingTask(null);
+          } else {
+            timer = window.setTimeout(check, 1500);
+          }
         }
       }
     };
@@ -164,7 +161,6 @@ export default function GeneratedExams() {
       return;
     }
     setStartingDistribution(true);
-    setCancellingDistribution(false);
     try {
       const result = await dashboardAPI.startDistribution(folder, filename, size, paper);
       setDistributionTask(result.task_id);
@@ -175,14 +171,13 @@ export default function GeneratedExams() {
     }
   };
 
-  const cancelDistribution = async () => {
-    if (!distributionTask) return;
-    setCancellingDistribution(true);
+  const stopTask = async (id, cancel, setError) => {
+    setStoppingTask(id);
     try {
-      await dashboardAPI.cancelDistribution(distributionTask);
+      await cancel(id);
     } catch (err) {
-      setDistributionError(err.response?.data?.detail || err.message);
-      setCancellingDistribution(false);
+      setError(err.response?.data?.detail || err.message);
+      setStoppingTask(null);
     }
   };
 
@@ -209,7 +204,9 @@ export default function GeneratedExams() {
         {validationError && <p role="alert" className="p-4 rounded-lg bg-red-50 text-red-700">{validationError}</p>}
         {distributionError && <p role="alert" className="p-4 rounded-lg bg-red-50 text-red-700">{distributionError}</p>}
         {validationTask && (
-          <TaskProgressBox status={validationStatus} fallback="Avvio della verifica dei QR..." />
+          <TaskProgressBox status={validationStatus} fallback="Avvio della verifica dei QR..."
+            onStop={() => stopTask(validationTask, dashboardAPI.cancelQrValidation, setValidationError)}
+            stopping={stoppingTask === validationTask} />
         )}
         {report && (
           <div role={report.valid ? 'status' : 'alert'} className={`p-4 rounded-lg ${report.valid ? 'bg-green-50 text-green-800' : 'bg-red-50 text-red-800'}`}>
@@ -231,9 +228,11 @@ export default function GeneratedExams() {
           </div>
         )}
         {bookletTask && (
-          <TaskProgressBox status={bookletStatus} fallback="Preparazione del libretto..." />
+          <TaskProgressBox status={bookletStatus} fallback="Preparazione del libretto..."
+            onStop={() => stopTask(bookletTask, dashboardAPI.cancelBooklet, setBookletError)}
+            stopping={stoppingTask === bookletTask} />
         )}
-        {bookletStatus?.completed && !bookletStatus.error && (
+        {bookletStatus?.status === 'Completed' && (
           <p className="p-4 rounded-lg bg-green-50 text-green-700">
             Libretto creato: {bookletStatus.result_data?.filename}
           </p>
@@ -242,11 +241,14 @@ export default function GeneratedExams() {
           <TaskProgressBox
             status={distributionStatus}
             fallback="Preparazione delle mazzette..."
-            onStop={cancelDistribution}
-            stopping={cancellingDistribution}
+            onStop={() => stopTask(distributionTask, dashboardAPI.cancelDistribution, setDistributionError)}
+            stopping={stoppingTask === distributionTask}
           />
         )}
-        {distributionStatus?.completed && !distributionStatus.error && (
+        {[validationStatus, bookletStatus, distributionStatus].some(status => status?.status === 'Cancelled') && (
+          <p role="status" className="p-4 rounded-lg bg-amber-50 text-amber-800">Operazione interrotta.</p>
+        )}
+        {distributionStatus?.status === 'Completed' && (
           <p className="p-4 rounded-lg bg-green-50 text-green-700">
             Mazzette create: {distributionStatus.result_data?.filenames?.join(', ')}
           </p>

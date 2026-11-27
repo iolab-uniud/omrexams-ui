@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { lazy, Suspense, useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { FileCheck, ArrowRight, Table, AlertCircle, FileSpreadsheet, Download, DownloadIcon, FileCode2, Home, FileOutput } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
@@ -8,16 +8,43 @@ import HelpButton from '../components/HelpButton';
 import { usePrompt } from '../hooks/usePrompt';
 import { correctAPI, markAPI, generateAPI } from '../api/client';
 import XlsxPreview from '../components/XlsxPreview';
+import VariantDifficultyReport from '../components/VariantDifficultyReport';
+import GradeRosterExport from '../components/GradeRosterExport';
+
+const PythonFormulaEditor = lazy(() => import('../components/PythonFormulaEditor'));
+
+const DEFAULT_FORMULA = `def assegna_punti(correct, marked, missing, wrong, size):
+    if not marked:
+        return 0, 1
+    attese = len(correct) + len(missing)
+    if not attese:
+        return 0, 1
+    punti = len(correct) / attese - 0.25 * len(wrong)
+    return max(0, punti), 1`;
+
+function WorkbookDownload({ folder, file, children }) {
+  return (
+    <a className="mt-2 inline-flex items-center gap-2 font-semibold underline"
+      href={`/api/data/${encodeURIComponent(folder)}/${encodeURIComponent(file)}`} download={file}>
+      <Download size={18} aria-hidden="true" />{children}
+    </a>
+  );
+}
 
 export default function Mark() {
   const [workingDirs, setWorkingDirs] = useState([]);
+  const [studentFiles, setStudentFiles] = useState([]);
+  const [workingDir, setWorkingDir] = useState('');
   const [allFiles, setAllFiles] = useState([]);
   const [loadingInitial, setLoadingInitial] = useState(true);
+  const [savedWorkbooks, setSavedWorkbooks] = useState(null);
+  const [savedError, setSavedError] = useState('');
+  const [loadingSaved, setLoadingSaved] = useState(false);
 
   // Calculation of votes
-  const [markWorkingDir, setMarkWorkingDir] = useState('');
   const [markOutput, setMarkOutput] = useState('voti.xlsx');
-  const [useCustomWeights, setUseCustomWeights] = useState(false);
+  const [gradingMode, setGradingMode] = useState('standard');
+  const [formula, setFormula] = useState(DEFAULT_FORMULA);
   const [weightCorrect, setWeightCorrect] = useState(1.0);
   const [weightWrong, setWeightWrong] = useState(-0.33);
   const [weightMissing, setWeightMissing] = useState(0.0);
@@ -26,14 +53,12 @@ export default function Mark() {
   const [markError, setMarkError] = useState(null);
 
   // Reports
-  const [reportWorkingDir, setReportWorkingDir] = useState('');
   const [reportOutput, setReportOutput] = useState('report.xlsx');
   const [reportResult, setReportResult] = useState(null);
   const [reportLoading, setReportLoading] = useState(false);
   const [reportError, setReportError] = useState(null);
 
   // Analyses
-  const [analysisWorkingDir, setAnalysisWorkingDir] = useState('');
   const [questionsList, setQuestionsList] = useState([]);
   const [selectedQuestion, setSelectedQuestion] = useState('');
   const [analysisMode, setAnalysisMode] = useState(''); // 'review' or 'students'
@@ -51,13 +76,9 @@ export default function Mark() {
     try {
       const status = await generateAPI.getFiles();
       setWorkingDirs(status.working_dirs || []);
+      setStudentFiles((status.students || []).filter(file => /\.xlsx?$/i.test(file) && !file.startsWith('~$')));
       // all_files might not be present in generateAPI.getFiles(), we can omit or handle it differently
       setAllFiles(status.jsons || []); // We don't strictly need allFiles except to check existing outputs, but outputs are now saved in working_dirs.
-      if (status.working_dirs && status.working_dirs.length > 0) {
-        setMarkWorkingDir(status.working_dirs[0]);
-        setReportWorkingDir(status.working_dirs[0]);
-        setAnalysisWorkingDir(status.working_dirs[0]);
-      }
     } catch (e) {
       console.error(e);
     } finally {
@@ -66,29 +87,56 @@ export default function Mark() {
   };
 
   useEffect(() => {
-    if (analysisWorkingDir) {
-      loadQuestionsList(analysisWorkingDir);
-    }
-  }, [analysisWorkingDir]);
-
-  const loadQuestionsList = async (working_dir) => {
-    try {
-      const res = await markAPI.getQuestionsList(working_dir);
+    if (!workingDir) return;
+    let active = true;
+    markAPI.getQuestionsList(workingDir).then(res => {
+      if (!active) return;
       setQuestionsList(res.questions);
-      if (res.questions.length > 0) {
-        setSelectedQuestion(JSON.stringify(res.questions[0]));
-      }
-    } catch (e) {
-      console.error("Errore nel caricamento delle domande:", e);
-      setQuestionsList([]);
-    }
+      setSelectedQuestion(res.questions.length ? JSON.stringify(res.questions[0]) : '');
+    }).catch(e => {
+      if (active) setAnalysisError(e.response?.data?.detail || 'Errore nel caricamento delle domande');
+    });
+    return () => { active = false; };
+  }, [workingDir]);
+
+  useEffect(() => {
+    if (!workingDir) return;
+    let active = true;
+    markAPI.getSavedWorkbooks(workingDir).then(result => {
+      if (active) setSavedWorkbooks(result);
+    }).catch(error => {
+      if (active) setSavedError(error.response?.data?.detail || 'Impossibile leggere i file Excel già salvati.');
+    }).finally(() => {
+      if (active) setLoadingSaved(false);
+    });
+    return () => { active = false; };
+  }, [workingDir]);
+
+  const selectWorkingDir = (event) => {
+    setWorkingDir(event.target.value);
+    setSavedWorkbooks(null);
+    setSavedError('');
+    setLoadingSaved(Boolean(event.target.value));
+    setMarkResult(null);
+    setReportResult(null);
+    setAnalysisResult(null);
+    setMarkError(null);
+    setReportError(null);
+    setAnalysisError(null);
+    setQuestionsList([]);
+    setSelectedQuestion('');
   };
 
+  const rosterExportFiles = studentFiles.filter(file => /\.xlsx$/i.test(file));
+  const displayedMark = markResult || savedWorkbooks?.grades;
+  const displayedReport = reportResult || savedWorkbooks?.report;
+  const workbookNames = new Set([...(savedWorkbooks?.files ?? []), markResult?.file, reportResult?.file]);
+
   const handleCalculateMark = async () => {
-    if (!markWorkingDir || !markOutput) return;
+    if (!workingDir || !markOutput) return;
     
     let currentOutput = markOutput;
-    while (allFiles.includes(currentOutput)) {
+    while (workbookNames.has(currentOutput)) {
       const userChoice = await prompt(`Il file "${currentOutput}" esiste già.\nInserisci un nuovo nome per creare un nuovo file, oppure lascia questo per sovrascriverlo (Annulla per fermare):`, currentOutput);
       if (userChoice === null) return;
       const newName = userChoice.trim();
@@ -104,8 +152,10 @@ export default function Mark() {
     setMarkError(null);
     setMarkResult(null);
     try {
-      const payload = { working_dir: markWorkingDir, outputfile: currentOutput };
-      if (useCustomWeights) {
+      const payload = { working_dir: workingDir, outputfile: currentOutput };
+      if (gradingMode === 'python') {
+        payload.python_formula = formula;
+      } else if (gradingMode === 'weights') {
         payload.use_custom_weights = true;
         payload.weight_correct = parseFloat(weightCorrect) || 0;
         payload.weight_wrong = parseFloat(weightWrong) || 0;
@@ -122,10 +172,10 @@ export default function Mark() {
   };
 
   const handleGenerateReport = async () => {
-    if (!reportWorkingDir || !reportOutput) return;
+    if (!workingDir || !reportOutput) return;
     
     let currentOutput = reportOutput;
-    while (allFiles.includes(currentOutput)) {
+    while (workbookNames.has(currentOutput)) {
       const userChoice = await prompt(`Il file "${currentOutput}" esiste già.\nInserisci un nuovo nome per creare un nuovo file, oppure lascia questo per sovrascriverlo (Annulla per fermare):`, currentOutput);
       if (userChoice === null) return;
       const newName = userChoice.trim();
@@ -141,7 +191,7 @@ export default function Mark() {
     setReportError(null);
     setReportResult(null);
     try {
-      const res = await markAPI.generateReport({ working_dir: reportWorkingDir, outputfile: currentOutput });
+      const res = await markAPI.generateReport({ working_dir: workingDir, outputfile: currentOutput });
       setReportResult(res);
       await loadStatus();
     } catch (e) {
@@ -152,7 +202,7 @@ export default function Mark() {
   };
 
   const handleAnalyze = async (mode, exportFormat = null) => {
-    if (!analysisWorkingDir || !selectedQuestion) return;
+    if (!workingDir || !selectedQuestion) return;
     
     let outputFilename = null;
     if (exportFormat) {
@@ -178,10 +228,10 @@ export default function Mark() {
     try {
       const q = JSON.parse(selectedQuestion);
       if (mode === 'review') {
-        const res = await markAPI.reviewQuestion(analysisWorkingDir, q.file, q.index, exportFormat, outputFilename);
+        const res = await markAPI.reviewQuestion(workingDir, q.file, q.index, exportFormat, outputFilename);
         setAnalysisResult({ type: 'review', data: res.results, exported: res.file, path: res.path });
       } else {
-        const res = await markAPI.studentsWithQuestion(analysisWorkingDir, q.file, q.index, exportFormat, outputFilename);
+        const res = await markAPI.studentsWithQuestion(workingDir, q.file, q.index, exportFormat, outputFilename);
         setAnalysisResult({ type: 'students', data: res.students, exported: res.file, path: res.path });
       }
       if (exportFormat) await loadStatus();
@@ -222,7 +272,22 @@ export default function Mark() {
         </section>
 
         {workingDirs.length > 0 && (
+          <section className="bg-white p-6 rounded-xl shadow-sm border border-gray-200">
+            <label htmlFor="grading-folder" className="block font-semibold text-gray-700 mb-2">Cartella di lavoro attiva:</label>
+            <select id="grading-folder" value={workingDir} onChange={selectWorkingDir}
+              disabled={markLoading || reportLoading || analysisLoading}
+              className="w-full max-w-lg border border-gray-300 p-2 rounded">
+              <option value="">Seleziona...</option>
+              {workingDirs.map(folder => <option key={folder} value={folder}>{folder}</option>)}
+            </select>
+            {!workingDir && <p className="mt-2 text-sm text-gray-600">Seleziona la cartella per accedere a voti, report e analisi.</p>}
+          </section>
+        )}
+
+        {workingDir && (
           <div className="grid grid-cols-1 gap-8">
+            {loadingSaved && <p role="status">Ricerca di voti e report già salvati...</p>}
+            {savedError && <p role="alert" className="text-red-700">{savedError}</p>}
             
             {/* Vote Calculation */}
             <section className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-orange-400 hover:shadow-md transition-all flex flex-col">
@@ -246,18 +311,12 @@ export default function Mark() {
               <div className="flex flex-col gap-4 bg-orange-50 p-4 rounded-lg">
                 <div className="flex gap-4 items-end">
                   <div className="flex-1">
-                    <label className="block text-sm font-bold text-gray-700 mb-1">Seleziona Cartella di lavoro:</label>
-                    <select value={markWorkingDir} onChange={(e) => setMarkWorkingDir(e.target.value)} className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500">
-                      {workingDirs.map(df => <option key={df} value={df}>{df}</option>)}
-                    </select>
-                  </div>
-                  <div className="flex-1">
                     <label className="block text-sm font-bold text-gray-700 mb-1">Nome file output (.xlsx):</label>
                     <input type="text" value={markOutput} onChange={(e) => setMarkOutput(e.target.value)} className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500" />
                   </div>
                   <button 
                     onClick={handleCalculateMark} 
-                    disabled={markLoading}
+                    disabled={loadingSaved || markLoading || !markOutput.trim() || (gradingMode === 'python' && !formula.trim())}
                     className="px-4 py-2 bg-orange-500 text-white rounded shadow hover:bg-orange-600 disabled:opacity-50 whitespace-nowrap"
                   >
                     {markLoading ? 'Calcolo in corso...' : 'Calcolo Voti'}
@@ -265,13 +324,18 @@ export default function Mark() {
                 </div>
                 
                 <div className="mt-1 border-t border-orange-200 pt-3">
-                  <label className="flex items-center gap-2 mb-2 cursor-pointer">
-                    <input type="checkbox" checked={useCustomWeights} onChange={(e) => setUseCustomWeights(e.target.checked)} className="w-4 h-4 text-orange-600 focus:ring-orange-500 border-gray-300 rounded" />
-                    <span className="text-sm font-bold text-gray-700">Usa pesi personalizzati (sovrascrive il calcolo standard)</span>
+                  <label className="block text-sm font-bold text-gray-700">
+                    Metodo di calcolo
+                    <select className="ml-3 border p-2 rounded bg-white" value={gradingMode}
+                      disabled={markLoading} onChange={(e) => setGradingMode(e.target.value)}>
+                      <option value="standard">Standard</option>
+                      <option value="weights">Pesi personalizzati</option>
+                      <option value="python">Funzione Python personalizzata</option>
+                    </select>
                   </label>
                   
-                  {useCustomWeights && (
-                    <div className="flex gap-4">
+                  {gradingMode === 'weights' && (
+                    <div className="flex gap-4 mt-3">
                       <div className="flex-1">
                         <label className="block text-xs font-bold text-gray-600 mb-1">Punti Risposta Esatta:</label>
                         <input type="number" step="0.01" value={weightCorrect} onChange={(e) => setWeightCorrect(e.target.value)} className="w-full border p-2 rounded focus:ring-2 focus:ring-orange-500 text-sm bg-white" />
@@ -286,15 +350,36 @@ export default function Mark() {
                       </div>
                     </div>
                   )}
+                  {gradingMode === 'python' && (
+                    <div className="mt-3 space-y-3">
+                      <p className="font-semibold text-gray-800" id="grading-formula-label">Codice Python</p>
+                      <Suspense fallback={<p role="status">Caricamento editor Python...</p>}>
+                        <PythonFormulaEditor value={formula} onChange={setFormula} readOnly={markLoading} />
+                      </Suspense>
+                      <div id="grading-inputs" className="text-sm text-gray-700">
+                        <p>OMRExams chiama la funzione una volta per domanda e per studente, con questi dati:</p>
+                        <dl className="mt-2 grid gap-x-3 gap-y-1 sm:grid-cols-[max-content_1fr]">
+                          <dt><code>correct</code></dt><dd>Lettere corrette segnate.</dd>
+                          <dt><code>marked</code></dt><dd>Tutte le lettere segnate; insieme vuoto se in bianco.</dd>
+                          <dt><code>missing</code></dt><dd>Lettere corrette non segnate.</dd>
+                          <dt><code>wrong</code></dt><dd>Lettere errate segnate.</dd>
+                          <dt><code>size</code></dt><dd>Numero totale di opzioni, non solo quelle corrette.</dd>
+                        </dl>
+                        <p className="mt-2">I primi quattro argomenti sono insiemi di lettere. Le lettere seguono l’ordine delle opzioni sulla scheda. File e indice della domanda sono nel foglio dei voti, ma non sono passati alla funzione.</p>
+                        <p className="mt-2">Restituisci <code>(punti, massimo)</code>, con un massimo positivo. Il voto proposto è la somma dei punti divisa per la somma dei massimi. Sono ammessi assegnazioni, condizioni, calcoli e <code>len</code>, <code>min</code>, <code>max</code>, <code>abs</code>; niente import o cicli.</p>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
               
               {markError && <div className="text-red-600 bg-red-50 p-3 rounded">{markError}</div>}
               
-              {markResult && (
+              {!markLoading && displayedMark && (
                 <div className="bg-emerald-50 border border-emerald-200 p-4 rounded-lg text-emerald-800">
-                  <p className="font-semibold">Calcolo dei voti completato. File excel salvato nella cartella di lavoro ({markWorkingDir})</p>
-                  <XlsxPreview filename={markResult.file} folder={markWorkingDir} headerRows={3} indexCols={1} centerHeaders={true} rotateLowestHeaders={true} />
+                  <p className="font-semibold">{markResult ? 'Calcolo dei voti completato' : 'File voti già salvato'}: {displayedMark.file}</p>
+                  <WorkbookDownload folder={workingDir} file={displayedMark.file}>Scarica il file voti</WorkbookDownload>
+                  <XlsxPreview filename={displayedMark.file} folder={workingDir} headerRows={3} indexCols={1} centerHeaders={true} rotateLowestHeaders={true} />
                 </div>
               )}
             </section>
@@ -317,18 +402,12 @@ export default function Mark() {
               </h2>
               <div className="flex gap-4 items-end bg-orange-50 p-4 rounded-lg">
                 <div className="flex-1">
-                  <label className="block text-sm font-bold text-gray-700 mb-1">Seleziona Cartella di lavoro:</label>
-                  <select value={reportWorkingDir} onChange={(e) => setReportWorkingDir(e.target.value)} className="w-full border p-2 rounded focus:ring-2 focus:ring-purple-500">
-                    {workingDirs.map(df => <option key={df} value={df}>{df}</option>)}
-                  </select>
-                </div>
-                <div className="flex-1">
                   <label className="block text-sm font-bold text-gray-700 mb-1">Nome file output (.xlsx):</label>
                   <input type="text" value={reportOutput} onChange={(e) => setReportOutput(e.target.value)} className="w-full border p-2 rounded focus:ring-2 focus:ring-purple-500" />
                 </div>
                 <button 
                   onClick={handleGenerateReport} 
-                  disabled={reportLoading}
+                  disabled={loadingSaved || reportLoading || !reportOutput.trim()}
                   className="px-4 py-2 bg-orange-500 text-white rounded shadow hover:bg-orange-600 disabled:opacity-50 whitespace-nowrap"
                 >
                   {reportLoading ? 'Generazione...' : 'Genera report'}
@@ -337,13 +416,23 @@ export default function Mark() {
               
               {reportError && <div className="text-red-600 bg-red-50 p-3 rounded">{reportError}</div>}
               
-              {reportResult && (
+              {!reportLoading && displayedReport && (
                 <div className="bg-emerald-50 border border-emerald-200 p-4 rounded-lg text-emerald-800">
-                  <p className="font-semibold">Generazione report completata. File excel salvato nella cartella di lavoro ({reportWorkingDir})</p>
-                  <XlsxPreview filename={reportResult.file} folder={reportWorkingDir} headerRows={2} indexCols={2} centerHeaders={true} rotateFirstIndex={true} />
+                  <p className="font-semibold">{reportResult ? 'Generazione report completata' : 'Report già salvato'}: {displayedReport.file}</p>
+                  <WorkbookDownload folder={workingDir} file={displayedReport.file}>Scarica il file report</WorkbookDownload>
+                  <XlsxPreview filename={displayedReport.file} folder={workingDir} headerRows={2} indexCols={2} centerHeaders={true} rotateFirstIndex={true} />
                 </div>
               )}
             </section>
+
+            {displayedMark && rosterExportFiles.length > 0 && !markLoading && (
+              <GradeRosterExport key={JSON.stringify([workingDir, displayedMark.file])}
+                folder={workingDir} gradesFile={displayedMark.file} studentFiles={rosterExportFiles} />
+            )}
+            {displayedMark && !rosterExportFiles.length && (
+              <p className="text-sm text-gray-600">Per compilare l’elenco studenti, carica un file .xlsx nella sezione Generazione.</p>
+            )}
+            <VariantDifficultyReport key={workingDir} folder={workingDir} studentFiles={studentFiles} />
 
             {/* Analysis Questions */}
             <section className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-orange-400 hover:shadow-md transition-all flex flex-col">
@@ -358,12 +447,6 @@ export default function Mark() {
               </h2>
               <div className="flex flex-col md:flex-row gap-4 items-end bg-orange-50 p-4 rounded-lg">
                 <div className="flex-1 w-full">
-                  <label className="block text-sm font-bold text-gray-700 mb-1">Seleziona Cartella di lavoro:</label>
-                  <select value={analysisWorkingDir} onChange={(e) => setAnalysisWorkingDir(e.target.value)} className="w-full border p-2 rounded focus:ring-2 focus:ring-orange-500">
-                    {workingDirs.map(df => <option key={df} value={df}>{df}</option>)}
-                  </select>
-                </div>
-                <div className="flex-1 w-full">
                   <label className="block text-sm font-bold text-gray-700 mb-1">Seleziona domanda:</label>
                   <select value={selectedQuestion} onChange={(e) => setSelectedQuestion(e.target.value)} className="w-full border p-2 rounded focus:ring-2 focus:ring-orange-500">
                     {questionsList.map((q, idx) => (
@@ -374,14 +457,14 @@ export default function Mark() {
                 <div className="flex gap-2">
                   <button 
                     onClick={() => handleAnalyze('students')} 
-                    disabled={analysisLoading}
+                    disabled={analysisLoading || !selectedQuestion}
                     className="px-4 py-2 bg-orange-500 text-white rounded shadow hover:bg-orange-600 disabled:opacity-50 whitespace-nowrap"
                   >
                     Studenti con questa domanda
                   </button>
                   <button 
                     onClick={() => handleAnalyze('review')} 
-                    disabled={analysisLoading}
+                    disabled={analysisLoading || !selectedQuestion}
                     className="px-4 py-2 bg-orange-700 text-white rounded shadow hover:bg-orange-800 disabled:opacity-50 whitespace-nowrap"
                   >
                     Revisione domanda
@@ -393,7 +476,7 @@ export default function Mark() {
               
               {analysisResult && analysisResult.exported && (
                 <div className="bg-emerald-50 border border-emerald-200 p-4 rounded-lg text-emerald-800">
-                  <p className="font-semibold">Analisi esportata con successo come <strong>{analysisResult.exported}</strong> nella cartella di lavoro ({analysisWorkingDir}).</p>
+                  <p className="font-semibold">Analisi esportata con successo come <strong>{analysisResult.exported}</strong> nella cartella di lavoro ({workingDir}).</p>
                 </div>
               )}
 

@@ -5,7 +5,20 @@ import { useNavigate } from 'react-router-dom';
 import BackButton from '../components/BackButton';
 import HomeButton from '../components/HomeButton';
 import HelpButton from '../components/HelpButton';
+import StopTaskButton from '../components/StopTaskButton';
 import { usePrompt } from '../hooks/usePrompt';
+
+function progressPercent(progress) {
+  return progress?.total > 0 ? (progress.current / progress.total) * 100 : 0;
+}
+
+function progressLabel(progress) {
+  const percent = `${Math.round(progressPercent(progress))}%`;
+  // During initialization the server can report a placeholder total.
+  return progress?.current > 0 && progress.total > 0
+    ? `(${progress.current} / ${progress.total} · ${percent})`
+    : `(${percent})`;
+}
 
 function Correct() {
   const navigate = useNavigate();
@@ -27,13 +40,18 @@ function Correct() {
   // --- SORT STATES ---
   const [selectedScans, setSelectedScans] = useState([]);
   const [uploading, setUploading] = useState(false);
+  const [uploadMessage, setUploadMessage] = useState('');
+  const [uploadStoppable, setUploadStoppable] = useState(false);
+  const uploadController = useRef(null);
   const fileInputRef = useRef(null);
   const [sortConfig, setSortConfig] = useState({
     working_dir: '',
-    paper: 'A4'
+    paper: 'AUTO'
   });
   const [sorting, setSorting] = useState(false);
-  const [sortProgress, setSortProgress] = useState(0);
+  const [sortTaskId, setSortTaskId] = useState(null);
+  const [stoppingSort, setStoppingSort] = useState(false);
+  const [sortProgress, setSortProgress] = useState(null);
   const [sortMessage, setSortMessage] = useState('');
   const [sortError, setSortError] = useState('');
   const [sortSuccess, setSortSuccess] = useState('');
@@ -45,7 +63,10 @@ function Correct() {
     pdf_filename: 'esami_corretti.pdf'
   });
   const [correcting, setCorrecting] = useState(false);
-  const [correctProgress, setCorrectProgress] = useState(0);
+  const [correctTaskId, setCorrectTaskId] = useState(null);
+  const [stoppingCorrect, setStoppingCorrect] = useState(false);
+  const [correctNotice, setCorrectNotice] = useState('');
+  const [correctProgress, setCorrectProgress] = useState(null);
   const [correctMessage, setCorrectMessage] = useState('');
   const [correctError, setCorrectError] = useState('');
   const [correctSuccess, setCorrectSuccess] = useState('');
@@ -61,6 +82,17 @@ function Correct() {
       
       const sortData = swd ? await sortAPI.getStatus(swd) : {};
       const correctData = cwd ? await correctAPI.getStatus(cwd) : {};
+      if (sortData.active_task) {
+        setSortTaskId(sortData.active_task.task_id);
+        setSorting(true);
+        setStoppingSort(Boolean(sortData.active_task.cancel_requested));
+        setSortConfig(previous => ({ ...previous, paper: sortData.active_task.paper }));
+      }
+      if (correctData.active_correction) {
+        setCorrectTaskId(correctData.active_correction.task_id);
+        setCorrecting(true);
+        setStoppingCorrect(Boolean(correctData.active_correction.cancel_requested));
+      }
       
       const combinedStatus = { 
           ...sortData, 
@@ -75,6 +107,7 @@ function Correct() {
           has_scans: sortData.has_scans || false,
           scans_count: sortData.scans_count || 0,
           scans_files: sortData.scans_files || [],
+          inspection_pages: sortData.inspection_pages || [],
           sorted_png_count: sortData.sorted_png_count || 0,
           has_datafile: correctData.has_datafile || false,
           has_sorted_scans: correctData.has_sorted_scans || false,
@@ -124,17 +157,41 @@ function Correct() {
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
+    const controller = new AbortController();
+    uploadController.current = controller;
     try {
       setUploading(true);
+      setSortError('');
+      setSortSuccess('');
       for (let i = 0; i < files.length; i++) {
-        await sortAPI.uploadScan(files[i], sortConfig.working_dir);
+        const label = `${files[i].name} (${i + 1}/${files.length})`;
+        setUploadStoppable(true);
+        setUploadMessage(`${label}: 0%`);
+        await sortAPI.uploadScan(files[i], sortConfig.working_dir, ({ loaded, total }) => {
+          if (total) {
+            const percent = Math.min(100, Math.round(100 * loaded / total));
+            if (loaded >= total) setUploadStoppable(false);
+            setUploadMessage(percent === 100
+              ? `${label}: salvataggio sul server...`
+              : `${label}: ${percent}%`);
+          }
+        }, controller.signal);
       }
       await loadStatus();
     } catch (err) {
-      console.error(err);
-      alert('Errore durante il caricamento dei file');
+      if (controller.signal.aborted) {
+        setSortSuccess('Caricamento interrotto. I file già caricati sono stati conservati.');
+        await loadStatus();
+      } else {
+        setSortError(err.response?.status === 413
+          ? 'Il server ha rifiutato il file per le sue dimensioni. Verifica i limiti di upload del proxy.'
+          : (err.response?.data?.detail || 'Errore durante il caricamento dei file'));
+      }
     } finally {
+      uploadController.current = null;
+      setUploadStoppable(false);
       setUploading(false);
+      setUploadMessage('');
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -150,12 +207,12 @@ function Correct() {
     }
     
     let cleanSorted = false;
-    if (status.sorted_png_count > 0) {
+    if (status.sorted_png_count > 0 || status.inspection_pages?.length > 0) {
       const choice = await prompt(
-        "La cartella data/sorted/ contiene già file PNG. Scegli come procedere:",
+        "Ci sono risultati di smistamento precedenti. Svuotandoli, eliminerai anche i PDF in «Da ispezionare». Le risposte imputate a mano e le scansioni originali saranno conservate.",
         "",
         [
-          { label: 'Svuota la cartella', value: 'S', className: 'bg-red-600 text-white hover:bg-red-700' },
+          { label: 'Svuota risultati precedenti', value: 'S', className: 'bg-red-600 text-white hover:bg-red-700' },
           { label: 'Mantieni e aggiungi', value: 'M', className: 'bg-blue-600 text-white hover:bg-blue-700' },
           { label: 'Annulla', value: 'A', className: 'bg-gray-200 text-gray-800 hover:bg-gray-300' }
         ],
@@ -172,51 +229,14 @@ function Correct() {
       setSortError('');
       setSortSuccess('');
       setSorting(true);
-      setSortProgress(0);
+      setSortTaskId(null);
+      setStoppingSort(false);
+      setSortProgress(null);
       setSortMessage('Avvio smistamento...');
 
       const reqPayload = { ...sortConfig, clean_sorted: cleanSorted, selected_scans: selectedScans };
       const response = await sortAPI.startSort(reqPayload);
-      
-      const eventSource = new EventSource(`/api/sse/stream/${response.task_id}`);
-
-      eventSource.onmessage = async (event) => {
-        const data = JSON.parse(event.data);
-        if (data.status === 'in_progress' || data.status === 'Starting') {
-          const pct = (data.total && data.total > 0) ? (data.progress / data.total) * 100 : (data.progress || 0);
-          setSortProgress(pct);
-          setSortMessage(data.message || 'Smistamento in corso...');
-        } else if (data.status === 'Completed' || data.status === 'completed') {
-          setSortProgress(100);
-          setSortMessage('Smistamento completato!');
-          
-          let successMsg = `I PDF scansionati sono stati smistati con successo per studente.`;
-          if (data.result_data && data.result_data.discarded_pages && data.result_data.discarded_pages.length > 0) {
-            const count = data.result_data.discarded_pages.length;
-            const details = data.result_data.discarded_pages.map(dp => {
-              const fname = dp.filename.split('/').pop().split('\\').pop();
-              return `- ${fname} (pagina ${dp.page + 1})`;
-            }).join('\n');
-            successMsg += `\n\n⚠️ ATTENZIONE: ${count} pagine sono state scartate perché non è stato trovato un QR code valido:\n${details}`;
-          }
-          setSortSuccess(successMsg);
-          
-          setSorting(false);
-          eventSource.close();
-          await loadStatus(); // Update status to unlock Phase 2
-        } else if (data.status === 'Failed' || data.status === 'failed') {
-          setSortError(`Errore: ${data.error}`);
-          setSorting(false);
-          eventSource.close();
-        }
-      };
-
-      eventSource.onerror = (err) => {
-        console.error("EventSource failed:", err);
-        setSortError("La connessione al server per gli aggiornamenti si è interrotta.");
-        setSorting(false);
-        eventSource.close();
-      };
+      setSortTaskId(response.task_id);
       
     } catch (err) {
       setSortError(err.response?.data?.detail || err.message);
@@ -224,7 +244,100 @@ function Correct() {
     }
   };
 
+  useEffect(() => {
+    if (!sortTaskId) return;
+    const eventSource = new EventSource(`/api/sse/stream/${sortTaskId}`);
+
+    eventSource.onmessage = async (event) => {
+      const data = JSON.parse(event.data);
+      setSortError('');
+      if (data.error && !data.status) {
+        setSortError('Smistamento non più disponibile: il backend potrebbe essere stato riavviato. Controlla le pagine già smistate prima di ripartire.');
+        setSorting(false);
+        setSortTaskId(null);
+        setStoppingSort(false);
+        eventSource.close();
+      } else if (data.status === 'in_progress' || data.status === 'Starting') {
+        setSortProgress({ current: data.progress, total: data.total });
+        setSortMessage(data.message || 'Smistamento in corso...');
+      } else if (data.completed) {
+        setSorting(false);
+        setSortTaskId(null);
+        setStoppingSort(false);
+        eventSource.close();
+        if (data.status === 'Completed' || data.status === 'completed') {
+          setSortMessage('Smistamento completato!');
+          const discarded = data.result_data?.discarded_pages || [];
+          setSortSuccess(discarded.length
+            ? `Smistamento completato. Pagine non assegnate in questo smistamento: ${discarded.length}. Le trovi in «Da ispezionare».`
+            : 'I PDF scansionati sono stati smistati con successo per studente.');
+        } else {
+          setSortError(data.error || data.message);
+        }
+        await loadStatus();
+      }
+    };
+
+    eventSource.onerror = () => {
+      setSortError('Connessione agli aggiornamenti interrotta. Riconnessione in corso; il pulsante Stop resta disponibile.');
+    };
+    return () => eventSource.close();
+  }, [sortTaskId]);
+
+  const stopSort = async () => {
+    setStoppingSort(true);
+    try {
+      await sortAPI.cancelSort(sortTaskId);
+      setSortMessage('Arresto dello smistamento in corso...');
+    } catch (err) {
+      setSortError(err.response?.data?.detail || err.message);
+      setStoppingSort(false);
+    }
+  };
+
   // --- CORRECT LOGIC ---
+  useEffect(() => {
+    if (!correctTaskId) return;
+    const stream = new EventSource(`/api/sse/stream/${correctTaskId}`);
+    stream.onmessage = ({ data: raw }) => {
+      const data = JSON.parse(raw);
+      setCorrectProgress({ current: data.progress, total: data.total });
+      setCorrectMessage(data.message || 'Correzione in corso...');
+      if (data.cancel_requested) setStoppingCorrect(true);
+      if (data.completed || data.error === 'Task not found') {
+        stream.close();
+        setCorrecting(false);
+        setCorrectTaskId(null);
+        setStoppingCorrect(false);
+        if (data.status === 'Cancelled') {
+          setCorrectError('');
+          setCorrectNotice(data.message);
+        } else if (data.error) {
+          setCorrectError(data.error === 'Task not found' ? 'Operazione non più disponibile sul server.' : data.error);
+        } else {
+          setCorrectError('');
+          setManualChecks(data.result_data?.manual_checks_needed ?? 0);
+          setCorrectSuccess('Gli esami sono stati corretti con successo e il database è stato aggiornato.');
+        }
+        loadStatus();
+      } else {
+        setCorrectNotice('');
+      }
+    };
+    stream.onerror = () => setCorrectNotice('Connessione agli aggiornamenti interrotta. Riconnessione in corso...');
+    return () => stream.close();
+  }, [correctTaskId]);
+
+  const stopCorrection = async () => {
+    setStoppingCorrect(true);
+    try {
+      await correctAPI.cancelCorrection(correctTaskId);
+    } catch (err) {
+      setStoppingCorrect(false);
+      setCorrectError(err.response?.data?.detail || err.message);
+    }
+  };
+
   const startCorrection = async () => {
     if (!correctConfig.working_dir) {
       setCorrectError('Seleziona una cartella di lavoro valida.');
@@ -263,43 +376,14 @@ function Correct() {
     try {
       setCorrectError('');
       setCorrectSuccess('');
+      setCorrectNotice('');
       setCorrecting(true);
-      setCorrectProgress(0);
+      setCorrectProgress(null);
       setCorrectMessage('Avvio correzione...');
 
       const reqPayload = { ...correctConfig, pdf_filename: currentPdfName };
       const response = await correctAPI.startCorrection(reqPayload);
-      
-      const eventSource = new EventSource(`/api/sse/stream/${response.task_id}`);
-
-      eventSource.onmessage = (event) => {
-        const data = JSON.parse(event.data);
-        if (data.status === 'in_progress' || data.status === 'Starting') {
-          const pct = (data.total && data.total > 0) ? (data.progress / data.total) * 100 : (data.progress || 0);
-          setCorrectProgress(pct);
-          setCorrectMessage(data.message || 'Correzione in corso...');
-        } else if (data.status === 'Completed' || data.status === 'completed') {
-          setCorrectProgress(100);
-          setCorrectMessage('Correzione completata');
-          setCorrectSuccess(`Gli esami sono stati corretti con successo ed il database è stato aggiornato`);
-          if (data.result_data && data.result_data.manual_checks_needed !== undefined) {
-            setManualChecks(data.result_data.manual_checks_needed);
-          }
-          setCorrecting(false);
-          eventSource.close();
-        } else if (data.status === 'Failed' || data.status === 'failed') {
-          setCorrectError(`Errore: ${data.error}`);
-          setCorrecting(false);
-          eventSource.close();
-        }
-      };
-
-      eventSource.onerror = (err) => {
-        console.error("EventSource failed:", err);
-        setCorrectError("La connessione al server per gli aggiornamenti si è interrotta.");
-        setCorrecting(false);
-        eventSource.close();
-      };
+      setCorrectTaskId(response.task_id);
       
     } catch (err) {
       setCorrectError(err.response?.data?.detail || err.message);
@@ -373,6 +457,7 @@ function Correct() {
                   onChange={(e) => setSortConfig({...sortConfig, paper: e.target.value})}
                   disabled={sorting}
                 >
+                  <option value="AUTO">Automatico (dal PDF)</option>
                   <option value="A4">A4</option>
                   <option value="A3">A3</option>
                 </select>
@@ -438,6 +523,20 @@ function Correct() {
                 >
                   {uploading ? 'Caricamento in corso...' : 'Carica nuovo file PDF'}
                 </button>
+                {uploading && (
+                  <div className="mt-2 flex flex-wrap items-center gap-3">
+                    <p className="text-sm text-purple-700" role="status">{uploadMessage}</p>
+                    {uploadStoppable && (
+                      <StopTaskButton
+                        label="Interrompi caricamento"
+                        onStop={() => {
+                          setUploadStoppable(false);
+                          uploadController.current?.abort();
+                        }}
+                      />
+                    )}
+                  </div>
+                )}
               </div>
             </section>
           )}
@@ -447,7 +546,7 @@ function Correct() {
             {!sorting && (
               <button
                 onClick={startSort}
-                disabled={!status.has_scans || !sortConfig.working_dir || selectedScans.length === 0}
+                disabled={uploading || !status.has_scans || !sortConfig.working_dir || selectedScans.length === 0}
                 className="px-8 py-3 bg-purple-600 text-white rounded-lg font-semibold shadow hover:bg-purple-700 focus:ring-4 focus:ring-purple-300 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Avvia smistamento scansioni
@@ -459,12 +558,17 @@ function Correct() {
                 <div className="bg-gray-200 rounded-full h-4 overflow-hidden">
                   <div 
                     className="bg-purple-600 h-full transition-all duration-300"
-                    style={{ width: `${sortProgress}%` }}
+                    style={{ width: `${progressPercent(sortProgress)}%` }}
                   ></div>
                 </div>
                 <p className="text-center mt-2 text-sm text-gray-600 font-medium">
-                  {sortMessage} ({Math.round(sortProgress)}%)
+                  {sortMessage} {progressLabel(sortProgress)}
                 </p>
+                {sortTaskId && (
+                  <div className="mt-4">
+                    <StopTaskButton onStop={stopSort} stopping={stoppingSort} label="Interrompi smistamento" />
+                  </div>
+                )}
               </div>
             )}
 
@@ -485,6 +589,20 @@ function Correct() {
               </div>
             )}
           </div>
+          {status.inspection_pages?.length > 0 && (
+            <section className="mt-6 rounded-xl border border-amber-200 bg-amber-50 p-5">
+              <h3 className="font-semibold text-amber-900">Pagine non assegnate ({status.inspection_pages.length})</h3>
+              <p className="mt-1 text-sm text-amber-900">
+                Lo smistamento non ha saputo attribuire queste pagine a uno studente. Non entrano nella correzione
+                automatica finché non le attribuisci.
+              </p>
+              <button type="button"
+                onClick={() => navigate(`/manual_correction?${new URLSearchParams({ folder: sortConfig.working_dir, view: 'unassigned' })}`)}
+                className="mt-3 rounded-lg bg-purple-700 px-4 py-2 font-bold text-white shadow hover:bg-purple-800">
+                Attribuisci le pagine
+              </button>
+            </section>
+          )}
         </div>
 
         {/* --- PHASE 2: CORRECTION --- */}
@@ -533,7 +651,7 @@ function Correct() {
           </section>
 
           {/* SECTION SETTINGS */}
-          <div className={`transition-all duration-300 ${!isFase2Ready ? 'pointer-events-none' : ''}`}>
+          <div className={`transition-all duration-300 ${!isFase2Ready && !correcting ? 'pointer-events-none' : ''}`}>
             {isFase2Ready && (
               <section className="group bg-white p-6 rounded-xl shadow-sm border border-gray-200 hover:border-green-400 hover:shadow-md transition-all flex flex-col mb-8">
                 <h3 className="text-xl font-semibold mb-4 text-gray-700 border-b pb-2 flex items-center">
@@ -610,14 +728,20 @@ function Correct() {
                   <div className="bg-gray-200 rounded-full h-4 overflow-hidden">
                     <div 
                       className="bg-emerald-600 h-full transition-all duration-300"
-                      style={{ width: `${correctProgress}%` }}
+                      style={{ width: `${progressPercent(correctProgress)}%` }}
                     ></div>
                   </div>
                   <p className="text-center mt-2 text-sm text-gray-600 font-medium">
-                    {correctMessage} ({Math.round(correctProgress)}%)
+                    {correctMessage} {progressLabel(correctProgress)}
                   </p>
+                  {correctTaskId && (
+                    <div className="mt-4">
+                      <StopTaskButton onStop={stopCorrection} stopping={stoppingCorrect} label="Interrompi correzione" />
+                    </div>
+                  )}
                 </div>
               )}
+              {correctNotice && <p className="mt-4 text-amber-800" role="status">{correctNotice}</p>}
 
               {correctSuccess && (
                 <div className="mt-8 text-center bg-green-50 text-green-700 p-6 rounded-xl border border-green-200 w-full shadow-sm">

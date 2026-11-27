@@ -1,8 +1,8 @@
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Optional, List, Literal
 
 class SortRequest(BaseModel):
     working_dir: str
-    paper: Optional[str] = "A4"
+    paper: Literal["AUTO", "A4", "A3"] = "AUTO"
     clean_sorted: Optional[bool] = False
     selected_scans: List[str]

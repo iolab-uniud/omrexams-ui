@@ -102,6 +102,7 @@ def _convert_source(source_path, progress, build_writers, candidate_names):
                 raise ValueError("Il PDF originale è cambiato durante la conversione.")
             variant = 1
             while True:
+                progress(len(writers), len(writers), "Pubblicazione dei file PDF")
                 names = candidate_names(len(writers), variant)
                 linked = []
                 try:

@@ -89,12 +89,14 @@ async def update_associations(req: BulkAssociateRequest):
             # Find the exam to update fullname and student_id
             exam = exams_table.get(Exam.student_id == assoc.original_id)
             if not exam:
-                exam = exams_table.get(Exam.student_id == int(assoc.original_id))
+                exam = exams_table.get(Exam.student_id.test(
+                    lambda value: type(value) is int and str(value) == assoc.original_id
+                ))
                 
             if exam:
                 exam['student_id'] = assoc.new_student_id
                 exam['fullname'] = assoc.new_fullname
-                exams_table.upsert(exam, Exam.student_id == assoc.original_id)
+                exams_table.update(exam, doc_ids=[exam.doc_id])
                 updated_count += 1
                 
                 # If the fix also exists, we update its student_id to maintain consistency
@@ -112,7 +114,9 @@ async def update_associations(req: BulkAssociateRequest):
                     old_prefix = f"{assoc.original_id}-"
                     new_prefix = f"{assoc.new_student_id}-"
                     for filename in os.listdir(sorted_dir):
-                        if filename.startswith(old_prefix) and filename.endswith(".png"):
+                        stem, extension = os.path.splitext(filename)
+                        identity, _, page = stem.rpartition("-")
+                        if extension == ".png" and identity == assoc.original_id and page.isascii() and page.isdecimal():
                             old_path = os.path.join(sorted_dir, filename)
                             new_path = os.path.join(sorted_dir, filename.replace(old_prefix, new_prefix, 1))
                             os.rename(old_path, new_path)

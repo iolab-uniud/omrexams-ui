@@ -103,17 +103,37 @@ def _find_generated_pdf(folder, filename):
     return pdf
 
 
+def task_progress(task_id):
+    def progress(current, total, message):
+        task_manager.check_cancelled(task_id)
+        task_manager.update_task(task_id, current, total, message)
+    return progress
+
+
+def cancel_dashboard_task(task_id, kind):
+    task = task_manager.get_task(task_id)
+    if not task or task.get("kind") != kind:
+        raise HTTPException(status_code=404, detail="Operazione non trovata.")
+    return {"cancelled": task_manager.request_cancel(task_id)}
+
+
+def finish_interrupted(task_id):
+    task_manager.get_task(task_id).update(
+        status="Cancelled", completed=True, message="Operazione interrotta dall'utente."
+    )
+
+
 def run_booklet_task(task_id, source_path, folder):
     import logging
 
     try:
         from services.booklet import create_booklet
 
-        filename = create_booklet(
-            source_path,
-            lambda current, total, message: task_manager.update_task(task_id, current, total, message),
-        )
+        task_manager.check_cancelled(task_id)
+        filename = create_booklet(source_path, task_progress(task_id))
         task_manager.complete_task(task_id, {"folder": folder, "filename": filename})
+    except TaskCancelled:
+        finish_interrupted(task_id)
     except Exception as exc:
         logging.getLogger("omrexams").exception("Errore nella preparazione del libretto A3")
         task_manager.fail_task(task_id, str(exc))
@@ -124,6 +144,7 @@ def start_booklet(request: BookletRequest, background_tasks: BackgroundTasks):
     _find_generated_pdf(request.folder, request.filename)
     source_path = os.path.join(DATA_DIR, request.folder, request.filename)
     task_id = task_manager.create_task()
+    task_manager.get_task(task_id)["kind"] = "booklet"
     background_tasks.add_task(run_booklet_task, task_id, source_path, request.folder)
     return {"task_id": task_id}
 
@@ -136,18 +157,20 @@ def booklet_status(task_id: str):
     return task
 
 
+@router.post("/booklet/{task_id}/cancel")
+def cancel_booklet(task_id: str):
+    return cancel_dashboard_task(task_id, "booklet")
+
+
 def run_distribution_task(task_id, source_path, folder, half_row, paper):
     try:
         from services.booklet import create_distribution
 
-        def progress(current, total, message):
-            task_manager.check_cancelled(task_id)
-            task_manager.update_task(task_id, current, total, message)
-
-        filenames = create_distribution(source_path, half_row, paper, progress)
+        task_manager.check_cancelled(task_id)
+        filenames = create_distribution(source_path, half_row, paper, task_progress(task_id))
         task_manager.complete_task(task_id, {"folder": folder, "filenames": filenames})
     except TaskCancelled:
-        task_manager.fail_task(task_id, "Operazione interrotta dall'utente.")
+        finish_interrupted(task_id)
     except Exception as exc:
         logging.getLogger("omrexams").exception("Errore nella preparazione delle mazzette per la consegna")
         task_manager.fail_task(task_id, str(exc))
@@ -164,6 +187,7 @@ def start_distribution(request: DistributionRequest, background_tasks: Backgroun
         raise HTTPException(status_code=400, detail="Formato di uscita non valido: usare A3 o A4.")
     source_path = os.path.join(DATA_DIR, request.folder, request.filename)
     task_id = task_manager.create_task()
+    task_manager.get_task(task_id)["kind"] = "distribution"
     background_tasks.add_task(
         run_distribution_task, task_id, source_path, request.folder, request.half_row, request.paper,
     )
@@ -180,9 +204,7 @@ def distribution_status(task_id: str):
 
 @router.post("/distribution/{task_id}/cancel")
 def cancel_distribution(task_id: str):
-    if task_manager.get_task(task_id) is None:
-        raise HTTPException(status_code=404, detail="Operazione non trovata.")
-    return {"cancelled": task_manager.request_cancel(task_id)}
+    return cancel_dashboard_task(task_id, "distribution")
 
 
 @router.get("/distribution-zip")
@@ -268,11 +290,11 @@ def run_qr_validation_task(task_id, source_path):
     try:
         from omrexams.qr_validation import validate_exam_qrs
 
-        result = validate_exam_qrs(
-            source_path,
-            lambda current, total, message: task_manager.update_task(task_id, current, total, message),
-        )
+        task_manager.check_cancelled(task_id)
+        result = validate_exam_qrs(source_path, task_progress(task_id))
         task_manager.complete_task(task_id, result)
+    except TaskCancelled:
+        finish_interrupted(task_id)
     except Exception as exc:
         logging.getLogger("omrexams").exception("Errore nella verifica dei QR e delle chiavi di correzione")
         task_manager.fail_task(task_id, str(exc))
@@ -291,6 +313,7 @@ def start_qr_validation(request: QRValidationRequest, background_tasks: Backgrou
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     task_id = task_manager.create_task()
+    task_manager.get_task(task_id)["kind"] = "qr-validation"
     background_tasks.add_task(run_qr_validation_task, task_id, source_path)
     return {"task_id": task_id}
 
@@ -301,6 +324,11 @@ def qr_validation_status(task_id: str):
     if task is None:
         raise HTTPException(status_code=404, detail="Verifica non trovata.")
     return task
+
+
+@router.post("/validate-qrs/{task_id}/cancel")
+def cancel_qr_validation(task_id: str):
+    return cancel_dashboard_task(task_id, "qr-validation")
 
 
 @router.get("/status", response_model=DashboardStatus)

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { generateAPI } from '../api/client';
-import { Play, Square, Upload, CheckCircle2, AlertCircle, ArrowLeft, FilePlus, X, FileText, Copy, Plus, Search, Download } from 'lucide-react';
+import { Play, Upload, CheckCircle2, AlertCircle, ArrowLeft, FilePlus, X, FileText, Copy, Plus, Search, Download } from 'lucide-react';
+import StopTaskButton from '../components/StopTaskButton';
 import HeaderFooterEditor from '../components/HeaderFooterEditor';
 import { useNavigate, useLocation } from 'react-router-dom';
 import PDFPreview from '../components/PDFPreview';
@@ -1556,14 +1557,9 @@ Inserisci un nuovo prefisso per i file:`,
             </div>
             <p className="text-blue-700">{progress ? `${progress.message} (${progress.progress} / ${progress.total})` : 'Inizializzazione...'}</p>
             {!progress?.completed && (
-              <button
-                type="button"
-                onClick={handleCancel}
-                disabled={isCancelling || progress?.status === 'Cancelling'}
-                className="mt-4 flex items-center gap-2 bg-red-600 text-white px-4 py-2 rounded-lg font-bold hover:bg-red-700 disabled:opacity-50"
-              >
-                <Square size={18} /> {isCancelling || progress?.status === 'Cancelling' ? 'Interruzione in corso...' : 'Blocca generazione'}
-              </button>
+              <div className="mt-4">
+                <StopTaskButton onStop={handleCancel} stopping={isCancelling || progress?.status === 'Cancelling'} label="Interrompi generazione" />
+              </div>
             )}
             {cancelError && <p className="text-red-600 mt-2">{cancelError}</p>}
             <LayoutWarnings warnings={progress?.warnings} truncated={progress?.warnings_truncated} />

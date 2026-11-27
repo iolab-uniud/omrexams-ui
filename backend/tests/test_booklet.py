@@ -245,13 +245,14 @@ class BookletTests(unittest.TestCase):
         with patch("services.booklet._decode_page", side_effect=codes):
             dashboard.run_distribution_task(task_id, str(self.source), "", 1, "A3")
         task = dashboard.task_manager.get_task(task_id)
-        self.assertEqual(task["status"], "Failed")
-        self.assertIn("interrotta", task["error"])
+        self.assertEqual(task["status"], "Cancelled")
+        self.assertIn("interrotta", task["message"])
         self.assertEqual(len(list(self.directory.glob("*.pdf"))), 1)
         self.assertEqual(list(self.directory.glob(".omrexams-booklet-*")), [])
 
     def test_cancel_is_ignored_once_task_is_completed(self):
         task_id = dashboard.task_manager.create_task()
+        dashboard.task_manager.get_task(task_id)["kind"] = "distribution"
         dashboard.task_manager.complete_task(task_id)
         self.assertFalse(dashboard.task_manager.request_cancel(task_id))
         self.assertEqual(dashboard.cancel_distribution(task_id), {"cancelled": False})
